@@ -3,3 +3,8 @@ label{display:block;margin:8px 4px}input[type=checkbox]{width:auto}a{color:#c218
 .importrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 4px}
 .importrow input[type=file]{flex:1;min-width:220px}
 button:disabled{opacity:.45;cursor:not-allowed}
+.presetrow{display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin:8px 4px}
+.presetrow label{margin:0}
+.reportstats{margin:8px 0}
+.reportstats .card{margin:6px}
+.tablewrap{overflow-x:auto}

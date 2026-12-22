@@ -96,6 +96,15 @@ profit, expenses, reports and purchase-invoice photos from them — see
   single monthly figure, so editing one changes every month shown in reports.
 - **Dashboard net profit** = daily-sales margin − fixed − other expenses.
   Break-even at 8% margin on ₹43,600 fixed = ₹5,45,000 sales/month.
+- **Reports (admin only):** pick any From/To date range, a preset (Today,
+  Last 7/30 days, This month, Last month, All data), or a specific month
+  that has data (e.g. an imported November). Shows total sales, gross
+  profit (margin), expenses and net profit for the range, a Retail vs
+  Distribution channel split, and day-wise sales. Fixed monthly expenses
+  are charged for the share of the month inside the range (a full month
+  charges the full amount); other expenses count on their actual dates.
+  Note the dashboard always shows the current month — use Reports to see
+  imported past months.
 - **Dues:** add udhaar, mark paid. **Parties:** customers/suppliers list.
 
 ## Delete / undo

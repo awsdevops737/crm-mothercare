@@ -428,12 +428,112 @@ function Dues({dues,admin,reload}){const[name,setName]=useState('');const[amt,se
  <input type="date" value={date} onChange={e=>setDate(e.target.value)}/><button>Add due</button></form>}
  <table><tbody>{dues.map(d=><tr key={d.id}><td>{d.party_name}</td><td>{inr(d.amount)}</td><td>{d.due_date}</td><td>{d.paid?'Paid':'Pending'}</td>
  <td>{admin&&!d.paid&&<button onClick={async()=>{await sb.from('dues').update({paid:true}).eq('id',d.id);reload()}}>Mark paid</button>}</td></tr>)}</tbody></table></div>}
-function Reports({sales,expenses,invoices,products}){const months=[...new Set(sales.map(s=>s.date?.slice(0,7)))].sort().reverse();
- const fixed=expenses.filter(e=>e.is_fixed).reduce((x,e)=>x+ +e.amount,0);
- return <div className="card"><h2>Reports</h2><p>Stock value at cost: {inr(products.reduce((x,p)=>x+p.stock*p.cost_price,0))}</p>
- <table><thead><tr><th>Month</th><th>Sales</th><th>Margin</th><th>Expenses</th><th>Net</th></tr></thead><tbody>
- {months.map(m=>{const ms=sales.filter(s=>s.date?.startsWith(m));const mg=ms.reduce((x,s)=>x+s.total_sales*s.margin_pct/100,0);
- const ex=fixed+expenses.filter(e=>!e.is_fixed&&e.date?.startsWith(m)).reduce((x,e)=>x+ +e.amount,0);
- return <tr key={m}><td>{m}</td><td>{inr(ms.reduce((x,s)=>x+ +s.total_sales,0))}</td><td>{inr(mg)}</td><td>{inr(ex)}</td><td>{inr(mg-ex)}</td></tr>})}
- </tbody></table><p>Sales bills profit total (record only — already counted in daily sales when the "add to daily sales" box was ticked; do not add again): {inr(invoices.filter(i=>i.kind==='sales').reduce((x,i)=>x+ +i.profit,0))}</p></div>}
+// --- Reports date helpers (local dates, YYYY-MM-DD strings compare correctly) ---
+const pad2=n=>String(n).padStart(2,'0');
+const dateStr=d=>`${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`;
+const parseDate=s=>{const[y,m,d]=String(s||'').split('-').map(Number);return new Date(y,(m||1)-1,d||1)};
+const addDays=(s,n)=>{const d=parseDate(s);d.setDate(d.getDate()+n);return dateStr(d)};
+const monthStart=s=>`${String(s).slice(0,7)}-01`;
+const monthEnd=s=>{const d=parseDate(monthStart(s));return dateStr(new Date(d.getFullYear(),d.getMonth()+1,0))};
+const shiftMonth=(s,n)=>{const d=parseDate(monthStart(s));return dateStr(new Date(d.getFullYear(),d.getMonth()+n,1))};
+const monthLabel=m=>parseDate(monthStart(m)).toLocaleDateString('en-IN',{month:'long',year:'numeric'});
+// Fixed expenses are monthly: charge the share of each calendar month that
+// falls inside the range (a full month = the full monthly amount).
+function fixedForRange(from,to,monthly){
+ let total=0,cur=monthStart(from);
+ while(cur<=to){
+  const end=monthEnd(cur),lo=from>cur?from:cur,hi=to<end?to:end;
+  const daysInMonth=parseDate(end).getDate();
+  const overlap=Math.round((parseDate(hi)-parseDate(lo))/86400000)+1;
+  total+=monthly*overlap/daysInMonth;
+  cur=shiftMonth(cur,1);
+ }
+ return total;
+}
+function Reports({sales,expenses,invoices,products}){
+ const now=today();
+ const[from,setFrom]=useState(monthStart(now));
+ const[to,setTo]=useState(now);
+ const[preset,setPreset]=useState('This month');
+ const fixedMonthly=expenses.filter(e=>e.is_fixed).reduce((x,e)=>x+ +e.amount,0);
+ // Months that actually have data, so imported past months (e.g. November)
+ // are one click away even when the current month is still empty.
+ const dataDates=[...sales.map(s=>s.date),...expenses.filter(e=>!e.is_fixed).map(e=>e.date),...invoices.map(i=>i.date)].filter(Boolean).sort();
+ const months=[...new Set(dataDates.map(d=>d.slice(0,7)))].sort().reverse();
+ const apply=(label,f,t)=>{setPreset(label);setFrom(f);setTo(t)};
+ const presets=[
+  ['Today',now,now],
+  ['Last 7 days',addDays(now,-6),now],
+  ['This month',monthStart(now),now],
+  ['Last month',shiftMonth(now,-1),monthEnd(shiftMonth(now,-1))],
+  ['Last 30 days',addDays(now,-29),now],
+  ...(dataDates.length?[['All data',dataDates[0],dataDates[dataDates.length-1]]]:[]),
+ ];
+ const valid=from&&to&&from<=to;
+ const inRange=d=>valid&&d&&d>=from&&d<=to;
+ const rangeSales=sales.filter(s=>inRange(s.date));
+ const sumSales=a=>a.reduce((x,s)=>x+ +s.total_sales,0);
+ const sumMargin=a=>a.reduce((x,s)=>x+ +s.total_sales*+s.margin_pct/100,0);
+ const totalSales=sumSales(rangeSales),grossProfit=sumMargin(rangeSales);
+ const otherExp=expenses.filter(e=>!e.is_fixed&&inRange(e.date)).reduce((x,e)=>x+ +e.amount,0);
+ const fixedExp=valid?fixedForRange(from,to,fixedMonthly):0;
+ const totalExp=fixedExp+otherExp,net=grossProfit-totalExp;
+ const days=valid?Math.round((parseDate(to)-parseDate(from))/86400000)+1:0;
+ const channels=[['retail','Retail counter'],['distribution','Distribution']].map(([key,label])=>{
+  const rows=rangeSales.filter(s=>s.channel===key);
+  return{key,label,sales:sumSales(rows),profit:sumMargin(rows),days:new Set(rows.map(s=>s.date)).size};
+ });
+ const byDay={};
+ for(const s of rangeSales){
+  const r=byDay[s.date]||(byDay[s.date]={date:s.date,retail:0,distribution:0,total:0,margin:0});
+  if(s.channel==='retail')r.retail+=+s.total_sales;else if(s.channel==='distribution')r.distribution+=+s.total_sales;
+  r.total+=+s.total_sales;r.margin+=+s.total_sales*+s.margin_pct/100;
+ }
+ const dayRows=Object.values(byDay).sort((a,b)=>a.date.localeCompare(b.date));
+ const rangeBills=invoices.filter(i=>i.kind==='sales'&&inRange(i.date));
+ return <div className="card"><h2>Reports</h2>
+ <p>Stock value at cost: {inr(products.reduce((x,p)=>x+p.stock*p.cost_price,0))}</p>
+ <h3>Date range</h3>
+ <div className="presetrow">
+  <label>From <input type="date" value={from} max={to||undefined} onChange={e=>{setFrom(e.target.value);setPreset('Custom')}}/></label>
+  <label>To <input type="date" value={to} min={from||undefined} onChange={e=>{setTo(e.target.value);setPreset('Custom')}}/></label>
+  <label>Month <select value={months.includes(from?.slice(0,7))&&from===monthStart(from)&&to===monthEnd(from)?from.slice(0,7):''}
+    onChange={e=>{const m=e.target.value;if(m)apply(monthLabel(m),monthStart(m),monthEnd(m))}}>
+   <option value="">Select month…</option>
+   {months.map(m=><option key={m} value={m}>{monthLabel(m)}</option>)}
+  </select></label>
+ </div>
+ <div className="presetrow">
+  {presets.map(([label,f,t])=><button key={label} type="button" className={preset===label?'':'ghost'} onClick={()=>apply(label,f,t)}>{label}</button>)}
+ </div>
+ {!valid?<p className="note">⚠ Choose a valid date range — the From date must be on or before the To date.</p>:<>
+ <p className="note">Showing <b>{from}</b> to <b>{to}</b> ({days} day{days===1?'':'s'}{preset?`, ${preset}`:''}). Sales and profit come from the daily-sales entries (Retail / Distribution tabs, including imported MyBillBook bills added to daily sales).</p>
+ <div className="grid reportstats">
+  <div className="card">Total sales<h3>{inr(totalSales)}</h3>{days?<>Avg {inr(totalSales/days)}/day</>:null}</div>
+  <div className="card">Gross profit (margin)<h3>{inr(grossProfit)}</h3>{totalSales?<>{(grossProfit/totalSales*100).toFixed(1)}% of sales</>:'No sales in range'}</div>
+  <div className="card">Expenses<h3>{inr(totalExp)}</h3>Fixed {inr(fixedExp)} + Other {inr(otherExp)}</div>
+  <div className="card big">Net profit<h2 className={net>=0?'green':'red'}>{inr(net)}</h2></div>
+ </div>
+ <p className="note">Fixed expenses ({inr(fixedMonthly)}/month) are charged for the share of the month inside the selected range — a full calendar month charges the full amount. Other expenses are counted on their actual dates.</p>
+ <h3>Channel split</h3>
+ <div className="tablewrap"><table><thead><tr><th>Channel</th><th>Sales</th><th>Share</th><th>Gross profit</th><th>Margin %</th><th>Days with sales</th></tr></thead><tbody>
+ {channels.map(c=><tr key={c.key}><td>{c.label}</td><td>{inr(c.sales)}</td><td>{totalSales?(c.sales/totalSales*100).toFixed(1)+'%':'—'}</td><td>{inr(c.profit)}</td><td>{c.sales?(c.profit/c.sales*100).toFixed(1)+'%':'—'}</td><td>{c.days}</td></tr>)}
+ <tr><td><b>Total</b></td><td><b>{inr(totalSales)}</b></td><td><b>{totalSales?'100%':'—'}</b></td><td><b>{inr(grossProfit)}</b></td><td><b>{totalSales?(grossProfit/totalSales*100).toFixed(1)+'%':'—'}</b></td><td><b>{dayRows.length}</b></td></tr>
+ </tbody></table></div>
+ <p className="note">Expenses and net profit are shown for the whole business above; they are not split between channels.</p>
+ <h3>Day-wise sales in range</h3>
+ {dayRows.length?<div className="tablewrap"><table><thead><tr><th>Date</th><th>Retail</th><th>Distribution</th><th>Total sales</th><th>Gross profit</th></tr></thead><tbody>
+ {dayRows.map(r=><tr key={r.date}><td>{r.date}</td><td>{inr(r.retail)}</td><td>{inr(r.distribution)}</td><td>{inr(r.total)}</td><td>{inr(r.margin)}</td></tr>)}
+ </tbody></table></div>:<p className="note">No daily-sales entries in this range. If you imported a MyBillBook report for these dates, check the sales-bills line below — and that “add to daily sales” was ticked during import.</p>}
+ <p>Sales bills in range (record only — already counted in daily sales when the "add to daily sales" box was ticked; do not add again): {rangeBills.length} bill(s), {inr(rangeBills.reduce((x,i)=>x+ +i.total,0))} sales, {inr(rangeBills.reduce((x,i)=>x+ +i.profit,0))} profit.</p>
+ </>}
+ <h3>Month-wise summary (all data)</h3>
+ <div className="tablewrap"><table><thead><tr><th>Month</th><th>Sales</th><th>Margin</th><th>Expenses</th><th>Net</th><th></th></tr></thead><tbody>
+ {months.map(m=>{const ms=sales.filter(s=>s.date?.startsWith(m));const mg=sumMargin(ms);
+ const ex=fixedMonthly+expenses.filter(e=>!e.is_fixed&&e.date?.startsWith(m)).reduce((x,e)=>x+ +e.amount,0);
+ return <tr key={m}><td>{monthLabel(m)}</td><td>{inr(sumSales(ms))}</td><td>{inr(mg)}</td><td>{inr(ex)}</td><td>{inr(mg-ex)}</td>
+ <td><button type="button" className="ghost" onClick={()=>apply(monthLabel(m),monthStart(m),monthEnd(m))}>View</button></td></tr>})}
+ </tbody></table></div>
+ {!months.length&&<p className="note">No sales, expenses or invoices yet.</p>}
+ </div>}
 createRoot(document.getElementById('root')).render(<App/>);

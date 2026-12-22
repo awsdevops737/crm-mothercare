@@ -1,6 +1,11 @@
 -- Mother Care CRM schema. Run in Supabase SQL Editor.
 create table if not exists profiles(id uuid primary key references auth.users on delete cascade,email text,role text check(role in('admin','employee')) default 'employee');
-create or replace function is_admin() returns boolean language sql stable security definer as $$ select exists(select 1 from profiles where id=auth.uid() and role='admin') $$;
+-- Admin if profiles role=admin matched by auth id OR by login email (profiles
+-- row id can differ if created manually), or the owner account itself.
+create or replace function is_admin() returns boolean language sql stable security definer set search_path=public as $$
+ select coalesce(auth.jwt()->>'email','')='admin@mothercare.com'
+     or exists(select 1 from profiles where role='admin'
+               and (id=auth.uid() or lower(email)=lower(coalesce(auth.jwt()->>'email','')))) $$;
 create table if not exists products(id bigint generated always as identity primary key,name text not null,barcode text unique,stock numeric default 0,cost_price numeric default 0,selling_price numeric default 0,mrp numeric default 0,low_stock_at numeric default 5,created_at timestamptz default now());
 create table if not exists parties(id bigint generated always as identity primary key,name text not null,type text check(type in('customer','supplier')),phone text,opening_due numeric default 0,created_at timestamptz default now());
 create table if not exists daily_sales(id bigint generated always as identity primary key,date date not null,channel text check(channel in('distribution','retail')) not null,total_sales numeric default 0,margin_pct numeric default 8,unique(date,channel));
@@ -14,7 +19,7 @@ do $$ declare t text; begin foreach t in array array['products','parties','daily
  execute format('drop policy if exists read_all on %I',t); execute format('create policy read_all on %I for select to authenticated using(true)',t);
  execute format('drop policy if exists admin_write on %I',t); execute format('create policy admin_write on %I for all to authenticated using(is_admin()) with check(is_admin())',t);
 end loop; end $$;
-drop policy if exists own_profile on profiles; create policy own_profile on profiles for select to authenticated using(id=auth.uid() or is_admin());
+drop policy if exists own_profile on profiles; create policy own_profile on profiles for select to authenticated using(id=auth.uid() or lower(email)=lower(coalesce(auth.jwt()->>'email','')) or is_admin());
 drop policy if exists admin_profiles on profiles; create policy admin_profiles on profiles for all to authenticated using(is_admin()) with check(is_admin());
 -- After creating users in Authentication, set roles:
 -- insert into profiles(id,email,role) values('USER-UUID','you@mail.com','admin') on conflict(id) do update set role='admin';

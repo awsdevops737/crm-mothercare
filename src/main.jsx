@@ -18,7 +18,24 @@ function App(){
  const admin=role==='admin';
  async function load(){for(const[t,s]of[['products',setProducts],['daily_sales',setSales],['expenses',setExpenses],['invoices',setInvoices],['parties',setParties],['dues',setDues]]){const{data}=await sb.from(t).select('*').order('id',{ascending:false});s(data||[])}}
  useEffect(()=>{if(!sb)return;sb.auth.getSession().then(async({data})=>{setUser(data.session?.user||null)});sb.auth.onAuthStateChange((_,s)=>setUser(s?.user||null))},[]);
- useEffect(()=>{if(user){sb.from('profiles').select('role').eq('id',user.id).single().then(({data})=>setRole(data?.role||'employee'));load()}},[user]);
+ useEffect(()=>{if(!user){setRole('employee');return}
+  let live=true;load();
+  (async()=>{
+   const email=(user.email||'').trim().toLowerCase();
+   // Owner account is always admin, even if profiles lookup fails (RLS/id mismatch).
+   if(email==='admin@mothercare.com'){if(live)setRole('admin');return}
+   try{
+    // Look up by auth user id first, then by email (profiles row may have a
+    // different id if it was created manually in the SQL editor).
+    let{data,error}=await sb.from('profiles').select('role').eq('id',user.id).maybeSingle();
+    if((error||!data?.role)&&email){
+     const r=await sb.from('profiles').select('role').ilike('email',email).maybeSingle();
+     if(r.data?.role)data=r.data;else if(r.error&&error)console.warn('profiles role lookup failed:',error.message,r.error.message);
+    }
+    if(live)setRole(data?.role==='admin'?'admin':'employee');
+   }catch(err){console.warn('profiles role lookup failed:',err);if(live)setRole('employee')}
+  })();
+  return()=>{live=false}},[user]);
  if(!sb)return <div className="card"><h1>Mother Care CRM — setup needed</h1><p>Supabase keys are missing, so login cannot start yet. This is not a blank-page error anymore.</p><ol><li>In the project folder, copy <b>.env.example</b> to a new file named <b>.env</b></li><li>Replace the two placeholder values with your real Supabase Project URL and anon key (Supabase → Settings → API)</li><li>Stop the terminal (Ctrl+C) and run <b>npm run dev</b> again</li><li>On Vercel, add the same two names under Settings → Environment Variables, then redeploy</li></ol><p>Never use the service_role key here — anon key only.</p></div>;
  if(!user)return <Login/>;
  const month=today().slice(0,7);

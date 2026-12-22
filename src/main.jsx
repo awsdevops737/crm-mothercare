@@ -1,4 +1,4 @@
-import React,{useEffect,useRef,useState} from 'react';import {createRoot} from 'react-dom/client';import {createClient} from '@supabase/supabase-js';import * as XLSX from 'xlsx';import {parseSalesRows,billKey,groupPdfTextItems,parseSalesPdfText} from './salesImport.js';import './style.css';
+import React,{useEffect,useRef,useState} from 'react';import {createRoot} from 'react-dom/client';import {createClient} from '@supabase/supabase-js';import * as XLSX from 'xlsx';import {parseSalesRows,billKey,groupPdfTextItems,parseSalesPdfText} from './salesImport.js';import {parseStock} from './stockImport.js';import './style.css';
 const SB_URL=import.meta.env.VITE_SUPABASE_URL||'',SB_KEY=import.meta.env.VITE_SUPABASE_ANON_KEY||'';
 const sb=(SB_URL&&SB_KEY&&!SB_URL.includes('your-project')&&SB_KEY!=='your-anon-key')?createClient(SB_URL,SB_KEY):null;
 const inr=n=>'₹'+Math.round(+n||0).toLocaleString('en-IN');
@@ -97,14 +97,9 @@ function Inventory({products,admin,reload}){const[q,setQ]=useState('');const[nam
   for(let i=0;i<ids.length;i+=200){const{error}=await sb.from('products').delete().in('id',ids.slice(i,i+200));if(error){alert(error.message);break}}
   setSel(new Set());reload()}
  async function imp(e){const f=e.target.files[0];e.target.value='';if(!f)return;
-  try{const wb=XLSX.read(await f.arrayBuffer());const rows=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]]);
-  const pick=(r,ks,ex=[])=>{for(const k of Object.keys(r)){const lk=k.toLowerCase();if(ks.some(x=>lk.includes(x))&&!ex.some(x=>lk.includes(x)))return r[k]}};
-  const items=rows.map(r=>{const bc=pick(r,['barcode','sku','code']);return{name:String(pick(r,['name','item','product'])||'').trim(),
-   barcode:bc==null||String(bc).trim()===''?null:String(bc).trim(),stock:+pick(r,['stock','qty','quantity'])||0,
-   cost_price:+pick(r,['purchase','cost','buy'])||0,selling_price:+pick(r,['selling','sale','price'],['purchase','cost','buy','mrp'])||0,
-   mrp:+pick(r,['mrp'])||0}}).filter(x=>x.name);
+  try{const wb=XLSX.read(await f.arrayBuffer());const{items,found}=parseStock(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,defval:null}));
   if(!items.length){alert('No products found in that file. Check it has a product name column.');return}
-  if(!confirm(`Import ${items.length} products from MyBillBook file? Products already in inventory (same barcode, or same name) will be UPDATED with the file's stock/cost/selling price — not duplicated.`))return;
+  if(!confirm(`Columns found: ${Object.entries(found).map(([f,h])=>f+' = '+h).join(', ')}\nNot found: ${['stock','cost_price','selling_price','mrp'].filter(f=>!found[f]).join(', ')||'none'}\nFirst item: ${items[0].name}, stock ${items[0].stock}, cost ${items[0].cost_price}, selling ${items[0].selling_price}\n\nImport ${items.length} products from MyBillBook file? Products already in inventory (same barcode, or same name) will be UPDATED with the file's stock/cost/selling price — not duplicated.`))return;
   // Match existing by barcode first, else exact name (case-insensitive). Track
   // rows inserted/updated during this import so duplicates inside the file
   // update the same product instead of inserting twice.
@@ -115,7 +110,7 @@ function Inventory({products,admin,reload}){const[q,setQ]=useState('');const[nam
   for(const item of items){
    const existing=(item.barcode&&byBarcode.get(item.barcode))||byName.get(item.name.toLowerCase());
    if(existing){
-    const payload={stock:item.stock,...(item.cost_price>0?{cost_price:item.cost_price}:{}),
+    const payload={...(found.stock?{stock:item.stock}:{}),...(item.cost_price>0?{cost_price:item.cost_price}:{}),
      ...(item.selling_price>0?{selling_price:item.selling_price}:{}),...(item.mrp>0?{mrp:item.mrp}:{}),
      ...(item.barcode&&!existing.barcode&&!byBarcode.has(item.barcode)?{barcode:item.barcode}:{})};
     const{error}=await sb.from('products').update(payload).eq('id',existing.id);

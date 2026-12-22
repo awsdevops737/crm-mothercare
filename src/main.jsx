@@ -29,10 +29,10 @@ function App(){
  const other=expenses.filter(e=>!e.is_fixed&&e.date?.startsWith(month)).reduce((x,e)=>x+ +e.amount,0);
  const net=margin(ms)-fixed-other;
  const low=products.filter(p=>p.stock<=p.low_stock_at);
- const tabs=['dashboard','retail','distribution','inventory','invoices','scanner','parties','dues',...(admin?['expenses','reports']:[])];
+ const tabs=['dashboard','retail','distribution','inventory','invoices','scanner','expenses','parties','dues','reports'];
  return <div><header><h1>Mother Care CRM</h1><span>{user.email} ({role})</span><button onClick={()=>sb.auth.signOut()}>Logout</button></header>
  <nav>{tabs.map(t=><button key={t} className={tab===t?'on':''} onClick={()=>setTab(t)}>{t}</button>)}</nav>
- {!admin&&<p className="note">Read-only access. Only admin can add/edit. Cost prices, margins and net profit are hidden from employees.</p>}
+ {!admin&&<p className="note">⚠ You are logged in as EMPLOYEE (read-only) — import, add/edit, expenses, reports & net profit are hidden. If you are Mohammed/admin, set your role to admin in Supabase profiles table (see README), then logout/login. Read-only access. Only admin can add/edit. Cost prices, margins and net profit are hidden from employees.</p>}
  {tab==='dashboard'&&<div className="grid">
    {admin&&<div className="card big">Net Profit (this month)<h2 className={net>=0?'green':'red'}>{inr(net)}</h2></div>}
    <div className="card">Distribution sales<h3>{inr(dist.reduce((x,s)=>x+ +s.total_sales,0))}</h3>{admin&&<>Margin {inr(margin(dist))}</>}</div>
@@ -40,6 +40,8 @@ function App(){
    {admin&&<div className="card">Expenses<h3>{inr(fixed+other)}</h3>Fixed {inr(fixed)} + Other {inr(other)}</div>}
    {admin&&<div className="card">Break-even sales<h3>{inr(fixed/0.08)}</h3>at 8% margin</div>}
    <div className="card">Low stock alerts<h3>{low.length}</h3>{low.slice(0,5).map(p=><div key={p.id}>{p.name}: {p.stock}</div>)}</div>
+   <div className="card">Products in inventory<h3>{products.length}</h3>{admin&&<>Stock value at cost {inr(products.reduce((x,p)=>x+p.stock*p.cost_price,0))}</>}</div>
+   <div className="card">Today's sales<h3>{inr(sales.filter(s=>s.date===today()).reduce((x,s)=>x+ +s.total_sales,0))}</h3>Retail + Distribution</div>
    <div className="card">Pending dues<h3>{inr(dues.filter(d=>!d.paid).reduce((x,d)=>x+ +d.amount,0))}</h3></div>
  </div>}
  {(tab==='retail'||tab==='distribution')&&<DailySales channel={tab} sales={sales} admin={admin} reload={load}/>}
@@ -48,14 +50,17 @@ function App(){
  {tab==='scanner'&&<Scanner products={products} admin={admin} reload={load}/>}
  {tab==='parties'&&<Parties parties={parties} admin={admin} reload={load}/>}
  {tab==='dues'&&<Dues dues={dues} admin={admin} reload={load}/>}
- {tab==='expenses'&&admin&&<Expenses expenses={expenses} admin={admin} reload={load}/>}
- {tab==='reports'&&admin&&<Reports sales={sales} expenses={expenses} invoices={invoices} products={products}/>}
+ {tab==='expenses'&&(admin?<Expenses expenses={expenses} admin={admin} reload={load}/>:<div className="card">Expenses are admin-only. Login with admin account to add/edit expenses.</div>)}
+ {tab==='reports'&&(admin?<Reports sales={sales} expenses={expenses} invoices={invoices} products={products}/>:<div className="card">Reports & net profit are admin-only.</div>)}
  </div>}
-function Login(){const[email,setEmail]=useState('');const[password,setPassword]=useState('');const[msg,setMsg]=useState('');
+function Login(){const[email,setEmail]=useState('');const[password,setPassword]=useState('');const[show,setShow]=useState(false);const[msg,setMsg]=useState('');
  return <form className="card login" onSubmit={async e=>{e.preventDefault();const{error}=await sb.auth.signInWithPassword({email,password});if(error)setMsg(error.message)}}>
  <h1>Mother Care CRM</h1><input placeholder="Email" value={email} onChange={e=>setEmail(e.target.value)} required/>
- <input type="password" placeholder="Password" value={password} onChange={e=>setPassword(e.target.value)} required/>
- <button>Login</button><p>{msg}</p><p className="note">Admin and employees login with accounts created in Supabase.</p></form>}
+ <div className="pwrow"><input type={show?'text':'password'} placeholder="Password" value={password} onChange={e=>setPassword(e.target.value)} required/>
+ <button type="button" onClick={()=>setShow(!show)}>{show?'🙈 Hide':'👁 Show'}</button></div>
+ <button>Login</button><p>{msg}</p>
+ <button type="button" className="ghost" onClick={async()=>{if(!email){setMsg('Enter email first');return}const{error}=await sb.auth.resetPasswordForEmail(email);setMsg(error?error.message:'Password reset email sent')}}>Forgot password?</button>
+ <p className="note">Admin and employees login with accounts created in Supabase.</p></form>}
 function DailySales({channel,sales,admin,reload}){const[date,setDate]=useState(today());const[total,setTotal]=useState('');const[margin,setMargin]=useState(channel==='retail'?15:8);const[msg,setMsg]=useState('');
  const rows=sales.filter(s=>s.channel===channel);
  return <div className="card"><h2>{channel==='retail'?'Retail Counter':'Distribution'} — Daily Sales</h2>
@@ -100,14 +105,17 @@ function Inventory({products,admin,reload}){const[q,setQ]=useState('');const[nam
   }catch(err){alert('Import failed: '+err.message)}}
  return <div className="card"><h2>Inventory ({products.length})</h2>
  {admin&&<><label className="btn">Import MyBillBook Excel/CSV<input type="file" accept=".xlsx,.xls,.csv" hidden onChange={imp}/></label>
- <p className="note">Re-importing is safe: same barcode/name updates stock &amp; prices instead of duplicating.</p>
+ <button type="button" onClick={()=>{const ws=XLSX.utils.json_to_sheet([{ 'Item Name':'Sample Diaper M','Barcode':'8901234567890','Stock':10,'Purchase Price':400,'Selling Price':500,'MRP':599}]);const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'Items');XLSX.writeFile(wb,'mybillbook-import-template.xlsx')}}>Download import template</button>
+ <p className="note">MyBillBook: Items/Inventory → Export Excel/CSV → upload here. Columns auto-matched (name, barcode, stock, purchase, selling). Re-importing is safe: same barcode/name updates stock &amp; prices instead of duplicating.</p>
  <form onSubmit={async e=>{e.preventDefault();const{error}=await sb.from('products').insert({name,barcode:barcode||null,cost_price:+cost,selling_price:+sell,stock:+stock});if(error)alert(error.message);reload()}}>
  <input placeholder="Product name" value={name} onChange={e=>setName(e.target.value)} required/><input placeholder="Barcode" value={barcode} onChange={e=>setBarcode(e.target.value)}/>
  <input type="number" placeholder="Cost ₹" value={cost} onChange={e=>setCost(e.target.value)}/><input type="number" placeholder="Selling ₹" value={sell} onChange={e=>setSell(e.target.value)}/>
  <input type="number" placeholder="Stock" value={stock} onChange={e=>setStock(e.target.value)}/><button>Add</button></form></>}
  <input placeholder="Search product/barcode" value={q} onChange={e=>setQ(e.target.value)}/>
- <table><thead><tr><th>Product</th><th>Barcode</th><th>Stock</th>{admin&&<th>Cost</th>}<th>Selling</th>{admin&&<th>Margin</th>}</tr></thead>
- <tbody>{products.filter(p=>(p.name+(p.barcode||'')).toLowerCase().includes(q.toLowerCase())).map(p=><tr key={p.id} className={p.stock<=p.low_stock_at?'low':''}><td>{p.name}</td><td>{p.barcode}</td><td>{p.stock}</td>{admin&&<td>{inr(p.cost_price)}</td>}<td>{inr(p.selling_price)}</td>{admin&&<td>{p.selling_price?Math.round((p.selling_price-p.cost_price)/p.selling_price*100):0}%</td>}</tr>)}</tbody></table></div>}
+ <table><thead><tr><th>Product</th><th>Barcode</th><th>Stock</th>{admin&&<th>Cost</th>}<th>Selling</th>{admin&&<th>Margin</th>}{admin&&<th>Actions</th>}</tr></thead>
+ <tbody>{products.filter(p=>(p.name+(p.barcode||'')).toLowerCase().includes(q.toLowerCase())).map(p=><tr key={p.id} className={p.stock<=p.low_stock_at?'low':''}><td>{p.name}</td><td>{p.barcode}</td><td>{p.stock}</td>{admin&&<td>{inr(p.cost_price)}</td>}<td>{inr(p.selling_price)}</td>{admin&&<td>{p.selling_price?Math.round((p.selling_price-p.cost_price)/p.selling_price*100):0}%</td>}
+ {admin&&<td><button onClick={async()=>{const stock=prompt('Stock for '+p.name,p.stock);if(stock===null)return;const sell=prompt('Selling price ₹',p.selling_price);if(sell===null)return;const{error}=await sb.from('products').update({stock:+stock,selling_price:+sell}).eq('id',p.id);if(error)alert(error.message);reload()}}>Edit</button>{' '}
+ <button onClick={async()=>{if(!confirm('Delete '+p.name+'?'))return;const{error}=await sb.from('products').delete().eq('id',p.id);if(error)alert(error.message);reload()}}>Delete</button></td>}</tr>)}</tbody></table></div>}
 function Invoices({invoices,products,admin,reload}){const[kind,setKind]=useState('purchase');const[party,setParty]=useState('');const[no,setNo]=useState('');const[date,setDate]=useState(today());
  const[channel,setChannel]=useState('retail');const[addDaily,setAddDaily]=useState(true);const[file,setFile]=useState(null);
  const[items,setItems]=useState([{name:'',qty:1,rate:0}]);const[msg,setMsg]=useState('');const[busy,setBusy]=useState(false);const[urls,setUrls]=useState({});const[fileKey,setFileKey]=useState(0);

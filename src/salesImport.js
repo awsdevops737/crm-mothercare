@@ -19,11 +19,23 @@ const COLS = {
   rate: ['unitprice', 'sellingprice', 'rateperunit', 'rate', 'price'],
   total: ['grandtotal', 'netamount', 'totalamount', 'billamount', 'invoicetotal', 'nettotal', 'payableamount', 'total', 'amount'],
   profit: ['grossprofit', 'profitamount', 'profit'],
+  // MyBillBook Invoice Report extras: Remaining = unpaid balance (NOT the
+  // bill total), Status Paid/Unpaid, Due Date. Captured so unpaid balances
+  // can be added to Dues; never used as the sales total.
+  remaining: ['remainingamount', 'remaining', 'balanceamount', 'outstandingamount', 'pendingamount'],
+  status: ['paymentstatus', 'status'],
+  dueDate: ['duedate', 'paymentdue'],
 };
 const EXCLUDE = {
+  // 'due' stops the Invoice Report's Due Date column being taken as the
+  // invoice date (its header wraps to Invoice/Date in the PDF).
+  date: ['due'],
+  invoice: ['link', 'date', 'amount', 'total'],
   party: ['item', 'product'],
   rate: ['purchase', 'cost', 'mrp', 'total', 'amount'],
-  total: ['paid', 'balance', 'due', 'tax', 'gst', 'discount', 'received', 'pending'],
+  // 'remaining'/'outstanding' stop the unpaid-balance column being taken
+  // as the bill total.
+  total: ['paid', 'balance', 'due', 'tax', 'gst', 'discount', 'received', 'pending', 'remaining', 'outstanding', 'unpaid'],
   profit: ['pct', 'percent', 'marginpct'],
 };
 
@@ -103,11 +115,29 @@ export function parseSalesRows(rows) {
   if (!Array.isArray(rows) || !rows.length) return { bills: [], skipped: 0, error: 'The file is empty.' };
   // Find the header row: scan the first 15 rows, score by recognised columns.
   let best = null;
+  const scoreOf = map => Object.keys(map).length + (map.total != null ? 2 : 0) + (map.date != null ? 2 : 0);
   for (let i = 0; i < Math.min(rows.length, 15); i++) {
     if (!Array.isArray(rows[i])) continue;
     const map = mapColumns(rows[i]);
-    const score = Object.keys(map).length + (map.total != null ? 2 : 0) + (map.date != null ? 2 : 0);
-    if (!best || score > best.score) best = { i, map, score };
+    const score = scoreOf(map);
+    if (!best || score > best.score) best = { i, map, score, dataStart: i + 1 };
+    // PDF headers can wrap over two lines (MyBillBook Invoice Report:
+    // "Invoice / No", "Invoice / Date"). If the next row is only short
+    // alphabetic fragments, try the cell-wise combined header; accept it
+    // only when it recognises strictly more, so a normal Excel header +
+    // first data row is never swallowed.
+    const next = rows[i + 1];
+    if (Array.isArray(next)) {
+      const frags = next.filter(c => c != null && String(c).trim() !== '');
+      if (frags.length && frags.every(c => /^[A-Za-z][A-Za-z .]*$/.test(String(c).trim()) && String(c).trim().length <= 20)) {
+        const width = Math.max(rows[i].length, next.length);
+        const combined = Array.from({ length: width }, (_, j) =>
+          `${rows[i][j] ?? ''} ${next[j] ?? ''}`.trim());
+        const cmap = mapColumns(combined);
+        const cscore = scoreOf(cmap);
+        if (cscore > score && (!best || cscore > best.score)) best = { i, map: cmap, score: cscore, dataStart: i + 2 };
+      }
+    }
   }
   if (!best || best.map.total == null || (best.map.date == null && best.map.invoice == null)) {
     return { bills: [], skipped: 0, error: 'Could not find sales columns in that file. It needs at least Date, Invoice/Bill No and Total/Amount columns (Party and Item columns are used when present). Download the sample template to see the expected format.' };
@@ -117,7 +147,7 @@ export function parseSalesRows(rows) {
   const groups = new Map(); // group key -> bill being built
   let skipped = 0;
 
-  for (let i = best.i + 1; i < rows.length; i++) {
+  for (let i = best.dataStart; i < rows.length; i++) {
     const r = rows[i];
     if (!Array.isArray(r) || r.every(c => c == null || String(c).trim() === '')) continue;
     const party = cleanText(get(r, 'party'));
@@ -134,12 +164,15 @@ export function parseSalesRows(rows) {
     const key = invoiceNo ? `inv|${invoiceNo.toLowerCase()}|${date || ''}` : `row|${i}`;
     let bill = groups.get(key);
     if (!bill) {
-      bill = { date, invoice_no: invoiceNo, party_name: party || 'Cash / Walk-in', items: [], _totals: [], _profit: null };
+      bill = { date, invoice_no: invoiceNo, party_name: party || 'Cash / Walk-in', items: [], _totals: [], _profit: null, remaining: null, status: '', due_date: null };
       groups.set(key, bill);
     }
     if (!bill.date && date) bill.date = date;
     if (party && bill.party_name === 'Cash / Walk-in') bill.party_name = party;
     if (totalVal) bill._totals.push(totalVal);
+    if (map.remaining != null && bill.remaining == null) bill.remaining = parseNumber(get(r, 'remaining'));
+    if (map.status != null && !bill.status) bill.status = cleanText(get(r, 'status'));
+    if (map.dueDate != null && !bill.due_date) bill.due_date = parseDate(get(r, 'dueDate'));
     const profitVal = map.profit != null ? parseNumber(get(r, 'profit')) : 0;
     if (profitVal) bill._profit = (bill._profit || 0) + profitVal;
     if (itemName && !isFooter(itemName)) {
@@ -166,6 +199,8 @@ export function parseSalesRows(rows) {
       date: bill.date, invoice_no: bill.invoice_no, party_name: bill.party_name,
       total: Math.round(total * 100) / 100,
       profit: bill._profit == null ? null : Math.round(bill._profit * 100) / 100,
+      remaining: bill.remaining == null ? null : Math.round(bill.remaining * 100) / 100,
+      status: bill.status || '', due_date: bill.due_date,
       items: bill.items.map(({ name, qty, rate }) => ({ name, qty, rate })),
     });
   }
@@ -202,7 +237,7 @@ export function groupPdfTextItems(items) {
     .filter(r => r.length);
 }
 
-const AMOUNT_RE = /(?:₹|Rs\.?)?\s*-?\(?\d{1,3}(?:,\d{2,3})*(?:\.\d{1,2})?\)?|-?\d+(?:\.\d{1,2})?/g;
+const AMOUNT_RE = /(?:₹|Rs\.?)?\s*-?\(?(?:\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\)?/g;
 const DATE_RE = /\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[\s-][A-Za-z]{3,9}[\s,-]+\d{4}|[A-Za-z]{3,9}[\s-]\d{1,2},?\s+\d{4}/;
 
 function amountsIn(s) {
@@ -218,28 +253,42 @@ export function parseSalesPdfText(text) {
   const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   let summaryTotal = null;
   for (const line of lines) {
-    if (/(grand\s*total|total\s*sales|net\s*sales|total\s*amount|sales\s*total)/i.test(line)) {
+    if (/(grand\s*total|total\s*sales|net\s*sales|total\s+(?:invoice\s+)?amount|sales\s*total)/i.test(line)) {
       const amts = amountsIn(line.replace(DATE_RE, ' '));
       if (amts.length) summaryTotal = amts[amts.length - 1];
     }
   }
   const bills = [];
   let skipped = 0;
-  for (const line of lines) {
+  for (const rawLine of lines) {
+    // Drop invoice links first: their digits/letters are not amounts.
+    const line = rawLine.replace(/https?:\/\/\S+/gi, ' ');
     const dateMatch = line.match(DATE_RE);
     if (!dateMatch) continue;
-    if (/(grand\s*total|total\s*sales|sub\s*total)/i.test(line)) { skipped++; continue; }
+    if (/(grand\s*total|total\s*sales|sub\s*total|total\s+(?:invoice\s+)?amount)/i.test(line)) { skipped++; continue; }
+    if (/^date\s*:/i.test(line)) { skipped++; continue; } // report period line
     const date = parseDate(dateMatch[0]);
-    const rest = line.replace(dateMatch[0], ' ');
+    // Remove every date (invoice date AND due date) so their numbers are
+    // never read as amounts.
+    let rest = line.replace(new RegExp(DATE_RE.source, 'g'), ' ');
+    // MyBillBook Invoice Report lines start with a plain invoice number.
+    let invoice_no = '';
+    const leadNo = rest.match(/^\s*(\d{1,10})\b/);
+    const invMatch = rest.match(/\b(?:INV|BILL|INVOICE|VOUCHER|REC)[-\s/#]*([A-Za-z0-9][A-Za-z0-9/-]*)/i);
+    if (invMatch) invoice_no = invMatch[0].replace(/\s+/g, '');
+    else if (leadNo) { invoice_no = leadNo[1]; rest = rest.replace(leadNo[0], ' '); }
+    const statusMatch = rest.match(/\b(unpaid|paid|partial(?:ly)?\s*paid)\b/i);
     const amts = amountsIn(rest);
     if (!date || !amts.length) { skipped++; continue; }
-    // Total is normally the last money column on a bill line.
-    const total = amts[amts.length - 1];
+    // Invoice Report layout is Amount | Remaining | ... | Paid/Unpaid, so
+    // with a status word the FIRST amount is the bill total and the second
+    // is the remaining balance. Other layouts put the total last.
+    const total = statusMatch ? amts[0] : amts[amts.length - 1];
+    const remaining = statusMatch ? (amts[1] ?? 0) : null;
     if (!(total > 0)) { skipped++; continue; }
-    const invMatch = rest.match(/\b(?:INV|BILL|INVOICE|VOUCHER|REC)[-\s/#]*([A-Za-z0-9][A-Za-z0-9/-]*)/i);
-    const invoice_no = invMatch ? invMatch[0].replace(/\s+/g, '') : '';
     let party = rest
       .replace(invMatch ? invMatch[0] : '', ' ')
+      .replace(/\b(unpaid|paid|partial(?:ly)?\s*paid)\b/i, ' ')
       .replace(AMOUNT_RE, ' ')
       .replace(/[₹|]+/g, ' ')
       .replace(/\s+/g, ' ')
@@ -250,6 +299,7 @@ export function parseSalesPdfText(text) {
     bills.push({
       date, invoice_no, party_name: party,
       total: Math.round(total * 100) / 100, profit: null, items: [],
+      remaining, status: statusMatch ? statusMatch[1] : '', due_date: null,
     });
   }
   bills.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));

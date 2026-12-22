@@ -3,20 +3,21 @@ const SB_URL=import.meta.env.VITE_SUPABASE_URL||'',SB_KEY=import.meta.env.VITE_S
 const sb=(SB_URL&&SB_KEY&&!SB_URL.includes('your-project')&&SB_KEY!=='your-anon-key')?createClient(SB_URL,SB_KEY):null;
 const inr=n=>'₹'+Math.round(+n||0).toLocaleString('en-IN');
 const today=()=>new Date().toLocaleDateString('en-CA');
-// Add one bill to a day's daily_sales total, blending margin so the bill's exact
-// profit is counted once: new margin% = (old margin ₹ + bill profit)/(old total + bill total)*100.
-async function addToDaily(date,channel,billTotal,billProfit){
- const{data:old,error}=await sb.from('daily_sales').select('*').eq('date',date).eq('channel',channel).maybeSingle();
- if(error)throw error;
- const oldTotal=+old?.total_sales||0,oldMargin=oldTotal*(+old?.margin_pct||0)/100,newTotal=oldTotal+billTotal;
- const margin_pct=newTotal?(oldMargin+billProfit)/newTotal*100:0;
- const{error:e2}=await sb.from('daily_sales').upsert({date,channel,total_sales:newTotal,margin_pct},{onConflict:'date,channel'});
- if(e2)throw e2;}
+const SOURCES=[['mybillbook','MyBillBook'],['manual','Manual bills'],['counter','Retail counter']];
+const rate=src=>src==='counter'?15:8;
+// Profit of a bill: exact where the item's cost is known, margin % on the rest.
+function priced(items,total,products,pct){let known=0,profit=0;
+ for(const i of items){const p=products.find(p=>p.name.toLowerCase()===i.name.trim().toLowerCase());
+  if(p&&+p.cost_price>0){known+=i.qty*i.rate;profit+=i.qty*(i.rate-p.cost_price)}}
+ const rest=Math.max(0,total-known);return{profit:profit+rest*pct/100,estimated:rest>0.5}}
+// Supabase returns at most 1000 rows per request, so read in pages.
+async function fetchAll(t){let all=[];for(let from=0;;){const{data,error}=await sb.from(t).select('*').order('id',{ascending:false}).range(from,from+999);
+ if(error){alert('Could not load '+t+': '+error.message);return all}if(!data.length)return all;all=all.concat(data);from+=data.length}}
 function App(){
  const[user,setUser]=useState(null);const[role,setRole]=useState('employee');const[tab,setTab]=useState('dashboard');
- const[products,setProducts]=useState([]);const[sales,setSales]=useState([]);const[expenses,setExpenses]=useState([]);const[invoices,setInvoices]=useState([]);const[parties,setParties]=useState([]);const[dues,setDues]=useState([]);
+ const[products,setProducts]=useState([]);const[expenses,setExpenses]=useState([]);const[invoices,setInvoices]=useState([]);const[parties,setParties]=useState([]);const[dues,setDues]=useState([]);
  const admin=role==='admin';
- async function load(){for(const[t,s]of[['products',setProducts],['daily_sales',setSales],['expenses',setExpenses],['invoices',setInvoices],['parties',setParties],['dues',setDues]]){const{data}=await sb.from(t).select('*').order('id',{ascending:false});s(data||[])}}
+ async function load(){for(const[t,s]of[['products',setProducts],['expenses',setExpenses],['invoices',setInvoices],['parties',setParties],['dues',setDues]]){s(await fetchAll(t))}}
  useEffect(()=>{if(!sb)return;sb.auth.getSession().then(async({data})=>{setUser(data.session?.user||null)});sb.auth.onAuthStateChange((_,s)=>setUser(s?.user||null))},[]);
  useEffect(()=>{if(!user){setRole('employee');return}
   let live=true;load();
@@ -38,30 +39,29 @@ function App(){
   return()=>{live=false}},[user]);
  if(!sb)return <div className="card"><h1>Mother Care CRM — setup needed</h1><p>Supabase keys are missing, so login cannot start yet. This is not a blank-page error anymore.</p><ol><li>In the project folder, copy <b>.env.example</b> to a new file named <b>.env</b></li><li>Replace the two placeholder values with your real Supabase Project URL and anon key (Supabase → Settings → API)</li><li>Stop the terminal (Ctrl+C) and run <b>npm run dev</b> again</li><li>On Vercel, add the same two names under Settings → Environment Variables, then redeploy</li></ol><p>Never use the service_role key here — anon key only.</p></div>;
  if(!user)return <Login/>;
+ const sales=invoices.filter(i=>i.kind==='sales'&&i.source!=='counter').map(i=>({date:i.date,channel:i.source,total_sales:+i.total,margin_pct:+i.total?i.profit/i.total*100:0}));
  const month=today().slice(0,7);
  const ms=sales.filter(s=>s.date?.startsWith(month));
- const dist=ms.filter(s=>s.channel==='distribution'),ret=ms.filter(s=>s.channel==='retail');
  const margin=a=>a.reduce((x,s)=>x+s.total_sales*s.margin_pct/100,0);
  const fixed=expenses.filter(e=>e.is_fixed).reduce((x,e)=>x+ +e.amount,0);
  const other=expenses.filter(e=>!e.is_fixed&&e.date?.startsWith(month)).reduce((x,e)=>x+ +e.amount,0);
  const net=margin(ms)-fixed-other;
  const low=products.filter(p=>p.stock<=p.low_stock_at);
- const tabs=['dashboard','retail','distribution','inventory','invoices','scanner','expenses','parties','dues','reports'];
+ const tabs=['dashboard','counter','inventory','invoices','scanner','expenses','parties','dues','reports'];
  return <div><header><h1>Mother Care CRM</h1><span>{user.email} ({role})</span><button onClick={()=>sb.auth.signOut()}>Logout</button></header>
  <nav>{tabs.map(t=><button key={t} className={tab===t?'on':''} onClick={()=>setTab(t)}>{t}</button>)}</nav>
  {!admin&&<p className="note">⚠ You are logged in as EMPLOYEE (read-only) — import, add/edit, expenses, reports & net profit are hidden. If you are Mohammed/admin, set your role to admin in Supabase profiles table (see README), then logout/login. Read-only access. Only admin can add/edit. Cost prices, margins and net profit are hidden from employees.</p>}
  {tab==='dashboard'&&<div className="grid">
    {admin&&<div className="card big">Net Profit (this month)<h2 className={net>=0?'green':'red'}>{inr(net)}</h2></div>}
-   <div className="card">Distribution sales<h3>{inr(dist.reduce((x,s)=>x+ +s.total_sales,0))}</h3>{admin&&<>Margin {inr(margin(dist))}</>}</div>
-   <div className="card">Retail counter sales<h3>{inr(ret.reduce((x,s)=>x+ +s.total_sales,0))}</h3>{admin&&<>Margin {inr(margin(ret))}</>}</div>
+   {SOURCES.map(([k,label])=>{const a=ms.filter(s=>s.channel===k);return <div className="card" key={k}>{label}<h3>{inr(a.reduce((x,s)=>x+s.total_sales,0))}</h3>{admin&&<>Gross profit {inr(margin(a))}</>}</div>})}
    {admin&&<div className="card">Expenses<h3>{inr(fixed+other)}</h3>Fixed {inr(fixed)} + Other {inr(other)}</div>}
    {admin&&<div className="card">Break-even sales<h3>{inr(fixed/0.08)}</h3>at 8% margin</div>}
    <div className="card">Low stock alerts<h3>{low.length}</h3>{low.slice(0,5).map(p=><div key={p.id}>{p.name}: {p.stock}</div>)}</div>
    <div className="card">Products in inventory<h3>{products.length}</h3>{admin&&<>Stock value at cost {inr(products.reduce((x,p)=>x+p.stock*p.cost_price,0))}</>}</div>
-   <div className="card">Today's sales<h3>{inr(sales.filter(s=>s.date===today()).reduce((x,s)=>x+ +s.total_sales,0))}</h3>Retail + Distribution</div>
+   <div className="card">Today's sales<h3>{inr(sales.filter(s=>s.date===today()).reduce((x,s)=>x+ +s.total_sales,0))}</h3>All three sources</div>
    <div className="card">Pending dues<h3>{inr(dues.filter(d=>!d.paid).reduce((x,d)=>x+ +d.amount,0))}</h3></div>
  </div>}
- {(tab==='retail'||tab==='distribution')&&<DailySales channel={tab} sales={sales} admin={admin} reload={load}/>}
+ {tab==='counter'&&<CounterTotal invoices={invoices} admin={admin} reload={load}/>}
  {tab==='inventory'&&<Inventory products={products} admin={admin} reload={load}/>}
  {tab==='invoices'&&<Invoices invoices={invoices} products={products} parties={parties} dues={dues} admin={admin} reload={load}/>}
  {tab==='scanner'&&<Scanner products={products} admin={admin} reload={load}/>}
@@ -78,17 +78,24 @@ function Login(){const[email,setEmail]=useState('');const[password,setPassword]=
  <button>Login</button><p>{msg}</p>
  <button type="button" className="ghost" onClick={async()=>{if(!email){setMsg('Enter email first');return}const{error}=await sb.auth.resetPasswordForEmail(email);setMsg(error?error.message:'Password reset email sent')}}>Forgot password?</button>
  <p className="note">Admin and employees login with accounts created in Supabase.</p></form>}
-function DailySales({channel,sales,admin,reload}){const[date,setDate]=useState(today());const[total,setTotal]=useState('');const[margin,setMargin]=useState(channel==='retail'?15:8);const[msg,setMsg]=useState('');
- const rows=sales.filter(s=>s.channel===channel);
- return <div className="card"><h2>{channel==='retail'?'Retail Counter':'Distribution'} — Daily Sales</h2>
- {admin&&<form onSubmit={async e=>{e.preventDefault();const{error}=await sb.from('daily_sales').upsert({date,channel,total_sales:+total,margin_pct:+margin},{onConflict:'date,channel'});setMsg(error?error.message:'Saved. Note: this replaces that day\'s total (scanner/bill additions for the day are overwritten, not added).');reload()}}>
- <input type="date" value={date} onChange={e=>setDate(e.target.value)}/><input type="number" placeholder="Total sales ₹" value={total} onChange={e=>setTotal(e.target.value)} required/>
- <input type="number" placeholder="Margin %" value={margin} onChange={e=>setMargin(e.target.value)}/><button>Save</button></form>}
+function CounterTotal({invoices,admin,reload}){const[date,setDate]=useState(today());const[total,setTotal]=useState('');const[pct,setPct]=useState(15);const[msg,setMsg]=useState('');
+ const rows=invoices.filter(i=>i.kind==='sales'&&i.source==='counter'&&i.invoice_no==='DAY-TOTAL');
+ return <div className="card"><h2>Retail Counter — unscanned sales</h2><p className="note">Enter only the day's counter sales that were NOT scanned or billed. Scanned sales are already counted. Saving again for the same date replaces only this entry.</p>
+ {admin&&<form onSubmit={async e=>{e.preventDefault();const row={kind:'sales',source:'counter',party_name:'Retail counter',invoice_no:'DAY-TOTAL',date,total:+total,profit:total*pct/100,estimated:true};
+  const old=rows.find(r=>r.date===date);const{error}=old?await sb.from('invoices').update(row).eq('id',old.id):await sb.from('invoices').insert(row);setMsg(error?error.message:'Saved.');reload()}}>
+ <input type="date" value={date} onChange={e=>setDate(e.target.value)} required/><input type="number" placeholder="Unscanned sales ₹" value={total} onChange={e=>setTotal(e.target.value)} required/>
+ <input type="number" placeholder="Margin %" value={pct} onChange={e=>setPct(e.target.value)}/><button>Save</button></form>}
  {msg&&<p className="note">{msg}</p>}
- <table><thead><tr><th>Date</th><th>Total sales</th>{admin&&<><th>Margin %</th><th>Margin ₹</th></>}{admin&&<th></th>}</tr></thead>
- <tbody>{rows.map(s=><tr key={s.id}><td>{s.date}</td><td>{inr(s.total_sales)}</td>{admin&&<><td>{(+s.margin_pct).toFixed(2)}%</td><td>{inr(s.total_sales*s.margin_pct/100)}</td></>}
- {admin&&<td><button onClick={async()=>{if(!confirm(`Delete ${channel} daily sales for ${s.date} (${inr(s.total_sales)})?`))return;const{error}=await sb.from('daily_sales').delete().eq('id',s.id);setMsg(error?error.message:'Deleted.');reload()}}>Delete</button></td>}</tr>)}</tbody></table></div>}
+ <table><tbody>{rows.map(r=><tr key={r.id}><td>{r.date}</td><td>{inr(r.total)}</td></tr>)}</tbody></table></div>}
 function Inventory({products,admin,reload}){const[q,setQ]=useState('');const[name,setName]=useState('');const[barcode,setBarcode]=useState('');const[cost,setCost]=useState('');const[sell,setSell]=useState('');const[stock,setStock]=useState('');
+ const[sel,setSel]=useState(new Set());
+ const shown=products.filter(p=>(p.name+(p.barcode||'')).toLowerCase().includes(q.toLowerCase()));
+ const picked=shown.filter(p=>sel.has(p.id));
+ const toggle=id=>{const n=new Set(sel);n.has(id)?n.delete(id):n.add(id);setSel(n)};
+ async function delSelected(){const ids=picked.map(p=>p.id);
+  if(!confirm(`Permanently delete ${ids.length} product(s)? This cannot be undone.`))return;
+  for(let i=0;i<ids.length;i+=200){const{error}=await sb.from('products').delete().in('id',ids.slice(i,i+200));if(error){alert(error.message);break}}
+  setSel(new Set());reload()}
  async function imp(e){const f=e.target.files[0];e.target.value='';if(!f)return;
   try{const wb=XLSX.read(await f.arrayBuffer());const rows=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]]);
   const pick=(r,ks,ex=[])=>{for(const k of Object.keys(r)){const lk=k.toLowerCase();if(ks.some(x=>lk.includes(x))&&!ex.some(x=>lk.includes(x)))return r[k]}};
@@ -129,13 +136,14 @@ function Inventory({products,admin,reload}){const[q,setQ]=useState('');const[nam
  <input type="number" placeholder="Cost ₹" value={cost} onChange={e=>setCost(e.target.value)}/><input type="number" placeholder="Selling ₹" value={sell} onChange={e=>setSell(e.target.value)}/>
  <input type="number" placeholder="Stock" value={stock} onChange={e=>setStock(e.target.value)}/><button>Add</button></form></>}
  <input placeholder="Search product/barcode" value={q} onChange={e=>setQ(e.target.value)}/>
- <table><thead><tr><th>Product</th><th>Barcode</th><th>Stock</th>{admin&&<th>Cost</th>}<th>Selling</th>{admin&&<th>Margin</th>}{admin&&<th>Actions</th>}</tr></thead>
- <tbody>{products.filter(p=>(p.name+(p.barcode||'')).toLowerCase().includes(q.toLowerCase())).map(p=><tr key={p.id} className={p.stock<=p.low_stock_at?'low':''}><td>{p.name}</td><td>{p.barcode}</td><td>{p.stock}</td>{admin&&<td>{inr(p.cost_price)}</td>}<td>{inr(p.selling_price)}</td>{admin&&<td>{p.selling_price?Math.round((p.selling_price-p.cost_price)/p.selling_price*100):0}%</td>}
+ {admin&&picked.length>0&&<p>{picked.length} selected <button type="button" onClick={delSelected}>Delete selected</button></p>}
+ <table><thead><tr>{admin&&<th><input type="checkbox" aria-label="Select all" checked={shown.length>0&&picked.length===shown.length} onChange={e=>setSel(e.target.checked?new Set(shown.map(p=>p.id)):new Set())}/></th>}<th>Product</th><th>Barcode</th><th>Stock</th>{admin&&<th>Cost</th>}<th>Selling</th>{admin&&<th>Margin</th>}{admin&&<th>Actions</th>}</tr></thead>
+ <tbody>{shown.map(p=><tr key={p.id} className={p.stock<=p.low_stock_at?'low':''}>{admin&&<td><input type="checkbox" checked={sel.has(p.id)} onChange={()=>toggle(p.id)}/></td>}<td>{p.name}</td><td>{p.barcode}</td><td>{p.stock}</td>{admin&&<td>{inr(p.cost_price)}</td>}<td>{inr(p.selling_price)}</td>{admin&&<td>{p.selling_price?Math.round((p.selling_price-p.cost_price)/p.selling_price*100):0}%</td>}
  {admin&&<td><button onClick={async()=>{const stock=prompt('Stock for '+p.name,p.stock);if(stock===null)return;const sell=prompt('Selling price ₹',p.selling_price);if(sell===null)return;const{error}=await sb.from('products').update({stock:+stock,selling_price:+sell}).eq('id',p.id);if(error)alert(error.message);reload()}}>Edit</button>{' '}
  <button onClick={async()=>{if(!confirm('Delete '+p.name+'?'))return;const{error}=await sb.from('products').delete().eq('id',p.id);if(error)alert(error.message);reload()}}>Delete</button></td>}</tr>)}</tbody></table></div>}
 function SalesImport({invoices,products,parties,dues,reload}){
- const[channel,setChannel]=useState('distribution');const[marginPct,setMarginPct]=useState(8);
- const[addDaily,setAddDaily]=useState(true);const[deductStock,setDeductStock]=useState(false);
+ const[marginPct,setMarginPct]=useState(8);
+ const[deductStock,setDeductStock]=useState(false);
  const[bills,setBills]=useState(null);const[file,setFile]=useState(null);const[fileName,setFileName]=useState('');
  const[msg,setMsg]=useState('');const[busy,setBusy]=useState(false);
  // Manual fallback when a PDF cannot be parsed (scanned/summary-only):
@@ -144,14 +152,8 @@ function SalesImport({invoices,products,parties,dues,reload}){
  const isPdf=f=>!!f&&(/\.pdf$/i.test(f.name)||f.type==='application/pdf');
  // Profit per bill: report's own profit column if present, else exact cost
  // profit for items matched in inventory, else margin% of the (unmatched) total.
- function billProfit(b){
-  if(b.profit!=null)return b.profit;
-  if(!b.items.length)return b.total*marginPct/100;
-  let profit=0,matchedTotal=0;
-  for(const i of b.items){const p=products.find(p=>p.name.toLowerCase()===i.name.trim().toLowerCase());
-   if(p&&+p.cost_price>0){profit+=i.qty*(i.rate-+p.cost_price);matchedTotal+=i.qty*i.rate}}
-  const rest=Math.max(0,b.total-matchedTotal);
-  return profit+rest*marginPct/100}
+ const billProfit=b=>b.profit!=null?b.profit:priced(b.items,b.total,products,marginPct).profit;
+ const isEstimated=b=>b.profit==null&&priced(b.items,b.total,products,marginPct).estimated;
  // Duplicate = same invoice no + date already saved as a sales bill (or the
  // same bill twice in this file). Bills without a number dedupe on
  // date+party+total.
@@ -233,18 +235,14 @@ function SalesImport({invoices,products,parties,dues,reload}){
    try{photo_url=await uploadPdf(file,date)}
    catch(err){setMsg('PDF upload failed: '+err.message+' — nothing saved. Make sure the invoice-photos storage bucket exists: in Supabase SQL Editor delete the old text, paste the whole supabase/schema.sql once, and Run.');return}
    const profit=Math.round(total*marginPct)/100;
-   const{error}=await sb.from('invoices').insert({kind:'sales',party_name,invoice_no,date,total,profit,items:[],photo_url});
+   const{error}=await sb.from('invoices').insert({kind:'sales',source:'mybillbook',estimated:true,party_name,invoice_no,date,total,profit,items:[],photo_url});
    if(error){setMsg('Save failed: '+error.message);return}
-   let dailyNote='';
-   if(addDaily){try{await addToDaily(date,channel,total,profit);
-     dailyNote=` Added to ${date} ${channel} daily sales, so net profit counts it.`}
-    catch(err){dailyNote=' ⚠ Saved, but adding to daily sales failed: '+err.message}}
-   setMsg(`PDF report saved: ${inr(total)} sales, profit ${inr(profit)} at ${marginPct}% margin. PDF stored for record (View photo in the list below).${dailyNote}`);
+   setMsg(`PDF report saved: ${inr(total)} sales, profit ${inr(profit)} (estimated at ${marginPct}%).`);
    setManual(null);setFile(null);setFileName('');reload();
   }finally{setBusy(false)}}
  // Step 2 (Confirm import button): save the previewed bills.
  async function confirmImport(){if(!fresh.length||busy)return;setBusy(true);
-  let saved=0,savedTotal=0,failed=0;const errs=[];const byDate=new Map();const stockUse=new Map();const newParties=new Set();
+  let saved=0,savedTotal=0,failed=0;const errs=[];const stockUse=new Map();const newParties=new Set();
   const knownParties=new Set(parties.map(p=>p.name.trim().toLowerCase()));
   // For a parsed PDF, also store the PDF itself and link it to its bills.
   // If the bucket is missing, still import the bills and warn (Excel import
@@ -254,19 +252,14 @@ function SalesImport({invoices,products,parties,dues,reload}){
    catch(err){pdfNote=' ⚠ Bills imported, but storing the PDF failed ('+err.message+') — re-run supabase/schema.sql to create the invoice-photos bucket.'}}
   for(const b of fresh){
    const date=b.date||today();
-   const{error}=await sb.from('invoices').insert({kind:'sales',party_name:b.party_name,invoice_no:b.invoice_no||null,date,total:b.total,profit:Math.round(b.profitCalc*100)/100,items:b.items,photo_url});
+   const{error}=await sb.from('invoices').insert({kind:'sales',source:'mybillbook',estimated:isEstimated(b),party_name:b.party_name,invoice_no:b.invoice_no||null,date,total:b.total,profit:Math.round(b.profitCalc*100)/100,items:b.items,photo_url});
    if(error){failed++;errs.push((b.invoice_no||b.party_name)+': '+error.message);continue}
    saved++;savedTotal+=b.total;
-   const agg=byDate.get(date)||{total:0,profit:0};agg.total+=b.total;agg.profit+=b.profitCalc;byDate.set(date,agg);
    if(deductStock)for(const i of b.items){const p=products.find(p=>p.name.toLowerCase()===i.name.trim().toLowerCase());
     if(p)stockUse.set(p.id,(stockUse.get(p.id)||0)+i.qty)}
    const pn=b.party_name.trim();
    if(pn&&pn!=='Cash / Walk-in'&&!knownParties.has(pn.toLowerCase())){knownParties.add(pn.toLowerCase());newParties.add(pn)}
   }
-  let dailyNote='';
-  if(addDaily&&saved){try{for(const[date,agg]of byDate)await addToDaily(date,channel,agg.total,agg.profit);
-    dailyNote=` Added to ${channel} daily sales for ${byDate.size} day(s), so net profit counts it.`}
-   catch(err){dailyNote=' ⚠ Bills saved, but adding to daily sales failed: '+err.message}}
   if(deductStock&&saved){for(const[id,qty]of stockUse){const p=products.find(p=>p.id===id);
     if(p)await sb.from('products').update({stock:+p.stock-qty}).eq('id',id)}}
   // Invoice Report Remaining > 0 = unpaid balance: add to Dues (udhaar)
@@ -278,14 +271,11 @@ function SalesImport({invoices,products,parties,dues,reload}){
   let partyNote='';
   if(newParties.size){const{error}=await sb.from('parties').insert([...newParties].map(name=>({name,type:'customer'})));
    if(!error)partyNote=` ${newParties.size} new customer(s) added to Parties.`}
-  setMsg(`Import done: ${saved} bill(s) saved (${inr(savedTotal)} sales), ${rows.length-fresh.length} duplicate(s) skipped${failed?`, ${failed} failed: ${errs.slice(0,3).join('; ')}`:''}.${dailyNote}${partyNote}${duesNote}${pdfNote}`);
+  setMsg(`Import done: ${saved} bill(s) saved (${inr(savedTotal)} sales), ${rows.length-fresh.length} duplicate(s) skipped${failed?`, ${failed} failed: ${errs.slice(0,3).join('; ')}`:''}.${partyNote}${duesNote}${pdfNote}`);
   setBills(null);setFile(null);setFileName('');reload();setBusy(false)}
  return <div className="card"><h3>Import MyBillBook sales report (Excel / CSV / PDF) — Submit-button version</h3>
- <p className="note">MyBillBook → Reports → Sales report → Export Excel/CSV <b>or PDF</b> → choose the file below and press <b>Submit</b> next to it. Submit only reads the file and shows a preview — nothing is saved until you press <b>Confirm import</b>. Excel is still the most accurate; a PDF is read from its text when possible, and if its bills cannot be read (scanned/summary PDF) you can store the PDF and type its total instead. Bills already imported are skipped, so re-uploading the same file is safe. Import retail and distribution reports separately, choosing the channel below each time. ⚠ If a day's total was already typed manually in Retail/Distribution including these bills, untick "add to daily sales" or it will count twice.</p>
- <label>Channel: <select value={channel} onChange={e=>{setChannel(e.target.value);setMarginPct(e.target.value==='retail'?15:8)}}>
- <option value="distribution">Distribution</option><option value="retail">Retail counter</option></select></label>
+ <p className="note">MyBillBook → Reports → Sales report → Export Excel/CSV <b>or PDF</b> → choose the file below and press <b>Submit</b> next to it. Submit only reads the file and shows a preview — nothing is saved until you press <b>Confirm import</b>. Excel is still the most accurate; a PDF is read from its text when possible, and if its bills cannot be read (scanned/summary PDF) you can store the PDF and type its total instead. Bills already imported are skipped, so re-uploading the same file is safe.  Do not also enter these bills as Manual bills.</p>
  <label>Margin % (used only where item cost/profit is not known): <input type="number" value={marginPct} onChange={e=>setMarginPct(+e.target.value)}/></label>
- <label><input type="checkbox" checked={addDaily} onChange={e=>setAddDaily(e.target.checked)}/> Add to daily sales + net profit (per bill date)</label>
  <label><input type="checkbox" checked={deductStock} onChange={e=>setDeductStock(e.target.checked)}/> Also deduct item stock from inventory (leave unticked if inventory stock was imported from MyBillBook after these sales — it already reflects them)</label>
  <div className="importrow">
  <input type="file" accept=".xlsx,.xls,.csv,.pdf,application/pdf" onChange={e=>{setFile(e.target.files[0]||null);setBills(null);setManual(null);setMsg('')}}/>
@@ -298,7 +288,7 @@ function SalesImport({invoices,products,parties,dues,reload}){
   const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'Sales');XLSX.writeFile(wb,'mybillbook-sales-report-sample.xlsx')}}>Download sample Excel format</button>
  {msg&&<p className="note">{msg}</p>}
  {manual&&<div className="card"><h4>Store PDF + enter its total manually</h4>
- <p className="note">The PDF file itself will be stored for record. Profit is taken at the {marginPct}% margin above{addDaily?' and added to daily sales/net profit':''}. Importing the same PDF name for the same date again is blocked as a duplicate.</p>
+ <p className="note">The PDF file itself will be stored for record. Profit is taken at the {marginPct}% margin above. Importing the same PDF name for the same date again is blocked as a duplicate.</p>
  <label>Report date: <input type="date" value={manual.date} onChange={e=>setManual({...manual,date:e.target.value})}/></label>
  <label>Total sales in this PDF report ₹: <input type="number" value={manual.total} onChange={e=>setManual({...manual,total:e.target.value})} placeholder="e.g. 45670"/></label>
  <label>Party / note (optional): <input value={manual.party} onChange={e=>setManual({...manual,party:e.target.value})} placeholder="MyBillBook sales report (PDF)"/></label>
@@ -311,14 +301,14 @@ function SalesImport({invoices,products,parties,dues,reload}){
  <td>{b.items.length?b.items.map(x=>`${x.name} ×${x.qty}`).join(', '):'—'}</td><td>{inr(b.total)}</td><td>{b.remaining!=null?inr(b.remaining):'—'}{b.status?' ('+b.status+')':''}</td><td>{inr(b.profitCalc)}</td>
  <td>{b.dup?'Duplicate — skip':'New'}</td></tr>)}</tbody></table>
  {rows.length>50&&<p className="note">Showing first 50 of {rows.length} bills.</p>}
- <button disabled={busy||!fresh.length} onClick={confirmImport}>{busy?'Importing…':`Confirm import — save ${fresh.length} new bill(s) as ${channel}`}</button>{' '}
+ <button disabled={busy||!fresh.length} onClick={confirmImport}>{busy?'Importing…':`Confirm import — save ${fresh.length} new bill(s) as MyBillBook`}</button>{' '}
  <button type="button" className="ghost" onClick={()=>{setBills(null);setMsg('')}}>Cancel</button></>}
  </div>}
 function Invoices({invoices,products,parties,dues,admin,reload}){const[kind,setKind]=useState('purchase');const[party,setParty]=useState('');const[no,setNo]=useState('');const[date,setDate]=useState(today());
- const[channel,setChannel]=useState('retail');const[addDaily,setAddDaily]=useState(true);const[file,setFile]=useState(null);
+ const[source,setSource]=useState('manual');const[file,setFile]=useState(null);
  const[items,setItems]=useState([{name:'',qty:1,rate:0}]);const[msg,setMsg]=useState('');const[busy,setBusy]=useState(false);const[urls,setUrls]=useState({});const[fileKey,setFileKey]=useState(0);
  const total=items.reduce((x,i)=>x+i.qty*i.rate,0);
- const profit=kind==='sales'?items.reduce((x,i)=>{const p=products.find(p=>p.name.toLowerCase()===i.name.trim().toLowerCase());return x+i.qty*(i.rate-(p?.cost_price||0))},0):0;
+ const{profit,estimated}=kind==='sales'?priced(items,total,products,rate(source)):{profit:0,estimated:false};
  // Signed links for stored invoice photos/PDFs (private bucket). Purchase
  // photos show company cost, so they are only linked for admin in the UI.
  useEffect(()=>{let live=true;(async()=>{const m={};
@@ -332,7 +322,7 @@ function Invoices({invoices,products,parties,dues,admin,reload}){const[kind,setK
    if(file){const safe=file.name.replace(/[^a-zA-Z0-9._-]/g,'_');photo_url=`${date}/${Date.now()}-${safe}`;
     const{error}=await sb.storage.from('invoice-photos').upload(photo_url,file,{contentType:file.type||undefined});
     if(error)throw new Error('Photo upload failed: '+error.message+' — invoice NOT saved. Make sure the invoice-photos storage bucket exists (re-run supabase/schema.sql).');}
-   const{error}=await sb.from('invoices').insert({kind,party_name:party,invoice_no:no,date,total,profit,items,photo_url});
+   const{error}=await sb.from('invoices').insert({kind,source:kind==='sales'?source:null,estimated,party_name:party,invoice_no:no,date,total,profit,items,photo_url});
    if(error)throw new Error('Invoice save failed: '+error.message);
    saved=true;
    const stockNow=new Map(products.map(p=>[p.id,+p.stock]));
@@ -342,8 +332,7 @@ function Invoices({invoices,products,parties,dues,admin,reload}){const[kind,setK
      if(se)throw new Error('Invoice saved, but stock update failed for '+i.name+': '+se.message)}
     else if(kind==='purchase'){const{error:se}=await sb.from('products').insert({name:i.name.trim(),stock:i.qty,cost_price:i.rate});
      if(se)throw new Error('Invoice saved, but adding product '+i.name+' failed: '+se.message)}}
-   if(kind==='sales'&&addDaily)await addToDaily(date,channel,total,profit);
-   setMsg('Invoice saved.'+(file?' Photo uploaded.':'')+(kind==='sales'&&addDaily?` Added to ${date} ${channel} daily sales.`:''));
+   setMsg('Invoice saved.'+(file?' Photo uploaded.':''));
    setParty('');setNo('');setFile(null);setFileKey(k=>k+1);setItems([{name:'',qty:1,rate:0}]);reload();
   }catch(err){
    if(photo_url&&!saved)await sb.storage.from('invoice-photos').remove([photo_url]);
@@ -360,28 +349,27 @@ function Invoices({invoices,products,parties,dues,admin,reload}){const[kind,setK
  <input type="number" placeholder="Rate ₹" value={i.rate} onChange={e=>{const a=[...items];a[idx].rate=+e.target.value;setItems(a)}}/></div>)}
  <datalist id="plist">{products.map(p=><option key={p.id} value={p.name}/>)}</datalist>
  <button type="button" onClick={()=>setItems([...items,{name:'',qty:1,rate:0}])}>+ Item</button>
- {kind==='sales'&&<><label><input type="checkbox" checked={addDaily} onChange={e=>setAddDaily(e.target.checked)}/> Add to that day's daily sales (counts this bill's profit once) — uncheck if this bill is already included in the day's total</label>
- <label>Channel: <select value={channel} onChange={e=>setChannel(e.target.value)}><option value="retail">Retail counter</option><option value="distribution">Distribution</option></select></label></>}
- <p>Total {inr(total)} {kind==='sales'&&<>· Profit {inr(profit)}</>}</p><button disabled={busy}>{busy?'Saving…':'Save invoice'}</button></form>}
+ {kind==='sales'&&<label>Source: <select value={source} onChange={e=>setSource(e.target.value)}><option value="manual">Manual bill (wholesale)</option><option value="counter">Retail counter</option></select></label>}
+ <p>Total {inr(total)} {kind==='sales'&&<>· Profit {inr(profit)}{estimated&&' (partly estimated)'}</>}</p><button disabled={busy}>{busy?'Saving…':'Save invoice'}</button></form>}
  {msg&&<p className="note">{msg}</p>}
- <table><thead><tr><th>Date</th><th>Kind</th><th>Party</th><th>Invoice no</th><th>Total</th>{admin&&<th>Profit</th>}<th>Photo</th></tr></thead>
- <tbody>{invoices.map(i=><tr key={i.id}><td>{i.date}</td><td>{i.kind}</td><td>{i.party_name}</td><td>{i.invoice_no}</td><td>{inr(i.total)}</td>{admin&&<td>{i.kind==='sales'?inr(i.profit):''}</td>}
+ <table><thead><tr><th>Date</th><th>Kind</th><th>Source</th><th>Party</th><th>Invoice no</th><th>Total</th>{admin&&<th>Profit</th>}<th>Photo</th></tr></thead>
+ <tbody>{invoices.map(i=><tr key={i.id}><td>{i.date}</td><td>{i.kind}</td><td>{i.kind==='sales'&&admin?<><select value={i.source||''} onChange={async e=>{const{error}=await sb.from('invoices').update({source:e.target.value}).eq('id',i.id);if(error)alert(error.message);reload()}}>{SOURCES.map(([k,l])=><option key={k} value={k}>{l}</option>)}</select>
+ <button onClick={async()=>{if(!confirm(`Delete bill ${i.invoice_no||''} ${inr(i.total)}? Stock and dues are NOT reversed.`))return;const{error}=await sb.from('invoices').delete().eq('id',i.id);if(error)alert(error.message);reload()}}>Delete</button></>:i.source}</td><td>{i.party_name}</td><td>{i.invoice_no}</td><td>{inr(i.total)}</td>{admin&&<td>{i.kind==='sales'?inr(i.profit)+(i.estimated?' (est.)':''):''}</td>}
  <td>{i.photo_url&&(admin||i.kind==='sales')?(urls[i.id]?<a href={urls[i.id]} target="_blank" rel="noreferrer">View photo</a>:'Photo…'):''}</td></tr>)}</tbody></table></div>}
 function Scanner({products,admin,reload}){const[code,setCode]=useState('');const[found,setFound]=useState(null);const[qty,setQty]=useState(1);
- const[addDaily,setAddDaily]=useState(true);const[busy,setBusy]=useState(false);const[msg,setMsg]=useState('');
+ const[busy,setBusy]=useState(false);const[msg,setMsg]=useState('');
  const videoRef=useRef();const controlsRef=useRef();
  function lookup(c){setCode(c);setFound(products.find(p=>String(p.barcode)===String(c).trim())||null)}
  async function camera(){const{BrowserMultiFormatReader}=await import('@zxing/browser');const reader=new BrowserMultiFormatReader();
   controlsRef.current=await reader.decodeFromVideoDevice(undefined,videoRef.current,(res)=>{if(res){lookup(res.getText());controlsRef.current?.stop()}})}
  async function record(){if(!found||busy)return;setBusy(true);setMsg('');
-  const total=found.selling_price*qty,profit=(found.selling_price-found.cost_price)*qty;
+  const total=found.selling_price*qty,{profit,estimated}=priced([{name:found.name,qty,rate:found.selling_price}],total,products,15);
   try{
    const{error}=await sb.from('products').update({stock:found.stock-qty}).eq('id',found.id);
    if(error)throw new Error('Stock update failed: '+error.message);
-   const{error:e2}=await sb.from('invoices').insert({kind:'sales',party_name:'Retail counter',date:today(),total,profit,items:[{name:found.name,qty,rate:found.selling_price}]});
+   const{error:e2}=await sb.from('invoices').insert({kind:'sales',source:'counter',estimated,party_name:'Retail counter',date:today(),total,profit,items:[{name:found.name,qty,rate:found.selling_price}]});
    if(e2)throw new Error('Stock deducted, but sale bill save failed: '+e2.message);
-   if(addDaily)await addToDaily(today(),'retail',total,profit);
-   setMsg('Sale recorded: '+inr(total)+(addDaily?" — added to today's retail daily sales.":' — bill/stock only, NOT added to daily sales.'));
+   setMsg('Sale recorded: '+inr(total));
    setFound({...found,stock:found.stock-qty});reload();
   }catch(err){setMsg(err.message);reload()}finally{setBusy(false)}}
  return <div className="card"><h2>Barcode Scanner</h2><p className="note">USB scanner: click box and scan (types + Enter). Or use phone camera.</p>
@@ -390,7 +378,6 @@ function Scanner({products,admin,reload}){const[code,setCode]=useState('');const
  {code&&!found&&<p className="red">Product not found for {code}. Add it in Inventory with this barcode.</p>}
  {found&&<div className="card"><h3>{found.name}</h3><p>Selling price: <b>{inr(found.selling_price)}</b>{found.mrp>0&&<> · MRP {inr(found.mrp)}</>} · Stock {found.stock}</p>
  {admin&&<><input type="number" min="1" value={qty} onChange={e=>setQty(+e.target.value)}/>
- <label><input type="checkbox" checked={addDaily} onChange={e=>setAddDaily(e.target.checked)}/> Add to today's retail daily sales (counts profit once — uncheck only if you will include this sale in tonight's retail total yourself)</label>
  <button disabled={busy} onClick={record}>{busy?'Recording…':'Record retail sale'}</button></>}</div>}
  {msg&&<p className="note">{msg}</p>}
  </div>}
@@ -479,18 +466,17 @@ function Reports({sales,expenses,invoices,products}){
  const fixedExp=valid?fixedForRange(from,to,fixedMonthly):0;
  const totalExp=fixedExp+otherExp,net=grossProfit-totalExp;
  const days=valid?Math.round((parseDate(to)-parseDate(from))/86400000)+1:0;
- const channels=[['retail','Retail counter'],['distribution','Distribution']].map(([key,label])=>{
+ const channels=SOURCES.map(([key,label])=>{
   const rows=rangeSales.filter(s=>s.channel===key);
   return{key,label,sales:sumSales(rows),profit:sumMargin(rows),days:new Set(rows.map(s=>s.date)).size};
  });
  const byDay={};
  for(const s of rangeSales){
-  const r=byDay[s.date]||(byDay[s.date]={date:s.date,retail:0,distribution:0,total:0,margin:0});
-  if(s.channel==='retail')r.retail+=+s.total_sales;else if(s.channel==='distribution')r.distribution+=+s.total_sales;
+  const r=byDay[s.date]||(byDay[s.date]={date:s.date,mybillbook:0,manual:0,counter:0,total:0,margin:0});
+  r[s.channel]+=+s.total_sales;
   r.total+=+s.total_sales;r.margin+=+s.total_sales*+s.margin_pct/100;
  }
  const dayRows=Object.values(byDay).sort((a,b)=>a.date.localeCompare(b.date));
- const rangeBills=invoices.filter(i=>i.kind==='sales'&&inRange(i.date));
  return <div className="card"><h2>Reports</h2>
  <p>Stock value at cost: {inr(products.reduce((x,p)=>x+p.stock*p.cost_price,0))}</p>
  <h3>Date range</h3>
@@ -507,7 +493,7 @@ function Reports({sales,expenses,invoices,products}){
   {presets.map(([label,f,t])=><button key={label} type="button" className={preset===label?'':'ghost'} onClick={()=>apply(label,f,t)}>{label}</button>)}
  </div>
  {!valid?<p className="note">⚠ Choose a valid date range — the From date must be on or before the To date.</p>:<>
- <p className="note">Showing <b>{from}</b> to <b>{to}</b> ({days} day{days===1?'':'s'}{preset?`, ${preset}`:''}). Sales and profit come from the daily-sales entries (Retail / Distribution tabs, including imported MyBillBook bills added to daily sales).</p>
+ <p className="note">Showing <b>{from}</b> to <b>{to}</b> ({days} day{days===1?'':'s'}{preset?`, ${preset}`:''}). Sales and profit come directly from the sales bills.</p>
  <div className="grid reportstats">
   <div className="card">Total sales<h3>{inr(totalSales)}</h3>{days?<>Avg {inr(totalSales/days)}/day</>:null}</div>
   <div className="card">Gross profit (margin)<h3>{inr(grossProfit)}</h3>{totalSales?<>{(grossProfit/totalSales*100).toFixed(1)}% of sales</>:'No sales in range'}</div>
@@ -522,10 +508,9 @@ function Reports({sales,expenses,invoices,products}){
  </tbody></table></div>
  <p className="note">Expenses and net profit are shown for the whole business above; they are not split between channels.</p>
  <h3>Day-wise sales in range</h3>
- {dayRows.length?<div className="tablewrap"><table><thead><tr><th>Date</th><th>Retail</th><th>Distribution</th><th>Total sales</th><th>Gross profit</th></tr></thead><tbody>
- {dayRows.map(r=><tr key={r.date}><td>{r.date}</td><td>{inr(r.retail)}</td><td>{inr(r.distribution)}</td><td>{inr(r.total)}</td><td>{inr(r.margin)}</td></tr>)}
- </tbody></table></div>:<p className="note">No daily-sales entries in this range. If you imported a MyBillBook report for these dates, check the sales-bills line below — and that “add to daily sales” was ticked during import.</p>}
- <p>Sales bills in range (record only — already counted in daily sales when the "add to daily sales" box was ticked; do not add again): {rangeBills.length} bill(s), {inr(rangeBills.reduce((x,i)=>x+ +i.total,0))} sales, {inr(rangeBills.reduce((x,i)=>x+ +i.profit,0))} profit.</p>
+ {dayRows.length?<div className="tablewrap"><table><thead><tr><th>Date</th><th>MyBillBook</th><th>Manual</th><th>Counter</th><th>Total sales</th><th>Gross profit</th></tr></thead><tbody>
+ {dayRows.map(r=><tr key={r.date}><td>{r.date}</td><td>{inr(r.mybillbook)}</td><td>{inr(r.manual)}</td><td>{inr(r.counter)}</td><td>{inr(r.total)}</td><td>{inr(r.margin)}</td></tr>)}
+ </tbody></table></div>:<p className="note">No sales in this range.</p>}
  </>}
  <h3>Month-wise summary (all data)</h3>
  <div className="tablewrap"><table><thead><tr><th>Month</th><th>Sales</th><th>Margin</th><th>Expenses</th><th>Net</th><th></th></tr></thead><tbody>

@@ -1,4 +1,4 @@
-import React,{useEffect,useRef,useState} from 'react';import {createRoot} from 'react-dom/client';import {createClient} from '@supabase/supabase-js';import * as XLSX from 'xlsx';import './style.css';
+import React,{useEffect,useRef,useState} from 'react';import {createRoot} from 'react-dom/client';import {createClient} from '@supabase/supabase-js';import * as XLSX from 'xlsx';import {parseSalesRows,billKey,groupPdfTextItems,parseSalesPdfText} from './salesImport.js';import './style.css';
 const SB_URL=import.meta.env.VITE_SUPABASE_URL||'',SB_KEY=import.meta.env.VITE_SUPABASE_ANON_KEY||'';
 const sb=(SB_URL&&SB_KEY&&!SB_URL.includes('your-project')&&SB_KEY!=='your-anon-key')?createClient(SB_URL,SB_KEY):null;
 const inr=n=>'₹'+Math.round(+n||0).toLocaleString('en-IN');
@@ -63,7 +63,7 @@ function App(){
  </div>}
  {(tab==='retail'||tab==='distribution')&&<DailySales channel={tab} sales={sales} admin={admin} reload={load}/>}
  {tab==='inventory'&&<Inventory products={products} admin={admin} reload={load}/>}
- {tab==='invoices'&&<Invoices invoices={invoices} products={products} admin={admin} reload={load}/>}
+ {tab==='invoices'&&<Invoices invoices={invoices} products={products} parties={parties} admin={admin} reload={load}/>}
  {tab==='scanner'&&<Scanner products={products} admin={admin} reload={load}/>}
  {tab==='parties'&&<Parties parties={parties} admin={admin} reload={load}/>}
  {tab==='dues'&&<Dues dues={dues} admin={admin} reload={load}/>}
@@ -133,7 +133,181 @@ function Inventory({products,admin,reload}){const[q,setQ]=useState('');const[nam
  <tbody>{products.filter(p=>(p.name+(p.barcode||'')).toLowerCase().includes(q.toLowerCase())).map(p=><tr key={p.id} className={p.stock<=p.low_stock_at?'low':''}><td>{p.name}</td><td>{p.barcode}</td><td>{p.stock}</td>{admin&&<td>{inr(p.cost_price)}</td>}<td>{inr(p.selling_price)}</td>{admin&&<td>{p.selling_price?Math.round((p.selling_price-p.cost_price)/p.selling_price*100):0}%</td>}
  {admin&&<td><button onClick={async()=>{const stock=prompt('Stock for '+p.name,p.stock);if(stock===null)return;const sell=prompt('Selling price ₹',p.selling_price);if(sell===null)return;const{error}=await sb.from('products').update({stock:+stock,selling_price:+sell}).eq('id',p.id);if(error)alert(error.message);reload()}}>Edit</button>{' '}
  <button onClick={async()=>{if(!confirm('Delete '+p.name+'?'))return;const{error}=await sb.from('products').delete().eq('id',p.id);if(error)alert(error.message);reload()}}>Delete</button></td>}</tr>)}</tbody></table></div>}
-function Invoices({invoices,products,admin,reload}){const[kind,setKind]=useState('purchase');const[party,setParty]=useState('');const[no,setNo]=useState('');const[date,setDate]=useState(today());
+function SalesImport({invoices,products,parties,reload}){
+ const[channel,setChannel]=useState('distribution');const[marginPct,setMarginPct]=useState(8);
+ const[addDaily,setAddDaily]=useState(true);const[deductStock,setDeductStock]=useState(false);
+ const[bills,setBills]=useState(null);const[file,setFile]=useState(null);const[fileName,setFileName]=useState('');
+ const[msg,setMsg]=useState('');const[busy,setBusy]=useState(false);
+ // Manual fallback when a PDF cannot be parsed (scanned/summary-only):
+ // store the PDF itself and save the total Mohammed types.
+ const[manual,setManual]=useState(null); // {date,total,party,invoice_no}
+ const isPdf=f=>!!f&&(/\.pdf$/i.test(f.name)||f.type==='application/pdf');
+ // Profit per bill: report's own profit column if present, else exact cost
+ // profit for items matched in inventory, else margin% of the (unmatched) total.
+ function billProfit(b){
+  if(b.profit!=null)return b.profit;
+  if(!b.items.length)return b.total*marginPct/100;
+  let profit=0,matchedTotal=0;
+  for(const i of b.items){const p=products.find(p=>p.name.toLowerCase()===i.name.trim().toLowerCase());
+   if(p&&+p.cost_price>0){profit+=i.qty*(i.rate-+p.cost_price);matchedTotal+=i.qty*i.rate}}
+  const rest=Math.max(0,b.total-matchedTotal);
+  return profit+rest*marginPct/100}
+ // Duplicate = same invoice no + date already saved as a sales bill (or the
+ // same bill twice in this file). Bills without a number dedupe on
+ // date+party+total.
+ const existing=new Set(invoices.filter(i=>i.kind==='sales').map(i=>billKey(i)));
+ const seen=new Set();const rows=(bills||[]).map(b=>{const k=billKey(b);const dup=existing.has(k)||seen.has(k);seen.add(k);
+  return{...b,profitCalc:billProfit(b),dup}});
+ const fresh=rows.filter(r=>!r.dup);
+ async function uploadPdf(f,date){
+  const safe=f.name.replace(/[^a-zA-Z0-9._-]/g,'_');
+  const path=`${date}/${Date.now()}-${safe}`;
+  const{error}=await sb.storage.from('invoice-photos').upload(path,f,{contentType:'application/pdf'});
+  if(error)throw new Error(error.message);
+  return path}
+ // Step 1 (Submit button): read the chosen file and show a preview.
+ // Nothing is saved at this step — saving happens only on Confirm import.
+ async function submitFile(){
+  if(!file||busy)return;setBusy(true);setMsg('');setBills(null);setManual(null);setFileName(file.name);
+  try{
+   if(isPdf(file)){
+    // Lazy-load pdf.js only when a PDF is actually submitted.
+    const pdfjs=await import('pdfjs-dist');
+    const worker=await import('pdfjs-dist/build/pdf.worker.min.mjs?url');
+    pdfjs.GlobalWorkerOptions.workerSrc=worker.default;
+    const doc=await pdfjs.getDocument({data:await file.arrayBuffer()}).promise;
+    const pdfRows=[];const textLines=[];
+    for(let p=1;p<=doc.numPages;p++){
+     const page=await doc.getPage(p);
+     const tc=await page.getTextContent();
+     const pageRows=groupPdfTextItems(tc.items);
+     pdfRows.push(...pageRows);
+     textLines.push(...pageRows.map(r=>r.join(' ')));
+    }
+    let parsed=parseSalesRows(pdfRows);
+    let summaryTotal=null;
+    if(parsed.error||!parsed.bills.length){
+     const fallback=parseSalesPdfText(textLines.join('\n'));
+     summaryTotal=fallback.summaryTotal;
+     if(fallback.bills.length)parsed={bills:fallback.bills,skipped:fallback.skipped,error:null};
+    }else{
+     summaryTotal=parseSalesPdfText(textLines.join('\n')).summaryTotal;
+    }
+    if(parsed.error||!parsed.bills.length){
+     setManual({date:today(),total:summaryTotal||'',party:'',invoice_no:''});
+     setMsg(`Could not read bills automatically from ${file.name} (it may be a scanned/image PDF or a summary-only report). No problem: the PDF will be stored for record — type the report total below${summaryTotal?` (prefilled with the ${inr(summaryTotal)} total printed in the PDF — please check it)`:''}, then press "Submit PDF + save total".`);
+     return;
+    }
+    const billsTotal=parsed.bills.reduce((x,b)=>x+b.total,0);
+    const mismatch=summaryTotal&&Math.abs(summaryTotal-billsTotal)>1
+     ?` ⚠ The PDF prints a total of ${inr(summaryTotal)} but the bills read add up to ${inr(billsTotal)} — check the preview carefully; if it looks wrong, Cancel and use the Excel export or the manual PDF total instead.`:'';
+    setBills(parsed.bills);
+    setMsg(`Read ${parsed.bills.length} bill(s) from PDF ${file.name}. Check the preview total against your MyBillBook report, then press "Confirm import" to save — nothing is saved yet.${mismatch}`);
+    return;
+   }
+   const wb=XLSX.read(await file.arrayBuffer(),{cellDates:true});
+   const ws=wb.Sheets[wb.SheetNames[0]];
+   const aoa=XLSX.utils.sheet_to_json(ws,{header:1,raw:true,defval:null});
+   const{bills:parsed,skipped,error}=parseSalesRows(aoa);
+   if(error){setMsg(error);return}
+   const noDate=parsed.filter(b=>!b.date).length;
+   setBills(parsed);
+   setMsg(`Read ${parsed.length} bill(s) from ${file.name}${skipped?`, skipped ${skipped} blank/total row(s)`:''}${noDate?`. ⚠ ${noDate} bill(s) have no readable date — they will be saved with today's date`:''}. Check the preview total against your MyBillBook report total, then press "Confirm import" to save — nothing is saved yet.`);
+  }catch(err){setMsg('Could not read that file: '+err.message+' — use the Excel (.xlsx), CSV or PDF sales-report export from MyBillBook.')}
+  finally{setBusy(false)}}
+ // Manual PDF fallback submit: upload/store the PDF, save one sales record
+ // for the typed total, and add it to daily sales/net profit if ticked.
+ async function submitManualPdf(){
+  if(!file||!manual||busy)return;
+  const total=+manual.total;
+  if(!(total>0)){setMsg('Enter the sales total from the PDF first.');return}
+  const date=manual.date||today();
+  const invoice_no=(manual.invoice_no||'').trim()||`PDF:${file.name}`;
+  const party_name=(manual.party||'').trim()||'MyBillBook sales report (PDF)';
+  if(existing.has(billKey({invoice_no,date}))){
+   setMsg(`This PDF report (${invoice_no}, ${date}) is already saved — skipped to avoid double counting. Change the date/invoice no if it is really a different report.`);return}
+  setBusy(true);
+  try{
+   let photo_url;
+   try{photo_url=await uploadPdf(file,date)}
+   catch(err){setMsg('PDF upload failed: '+err.message+' — nothing saved. Make sure the invoice-photos storage bucket exists: in Supabase SQL Editor delete the old text, paste the whole supabase/schema.sql once, and Run.');return}
+   const profit=Math.round(total*marginPct)/100;
+   const{error}=await sb.from('invoices').insert({kind:'sales',party_name,invoice_no,date,total,profit,items:[],photo_url});
+   if(error){setMsg('Save failed: '+error.message);return}
+   let dailyNote='';
+   if(addDaily){try{await addToDaily(date,channel,total,profit);
+     dailyNote=` Added to ${date} ${channel} daily sales, so net profit counts it.`}
+    catch(err){dailyNote=' ⚠ Saved, but adding to daily sales failed: '+err.message}}
+   setMsg(`PDF report saved: ${inr(total)} sales, profit ${inr(profit)} at ${marginPct}% margin. PDF stored for record (View photo in the list below).${dailyNote}`);
+   setManual(null);setFile(null);setFileName('');reload();
+  }finally{setBusy(false)}}
+ // Step 2 (Confirm import button): save the previewed bills.
+ async function confirmImport(){if(!fresh.length||busy)return;setBusy(true);
+  let saved=0,savedTotal=0,failed=0;const errs=[];const byDate=new Map();const stockUse=new Map();const newParties=new Set();
+  const knownParties=new Set(parties.map(p=>p.name.trim().toLowerCase()));
+  // For a parsed PDF, also store the PDF itself and link it to its bills.
+  // If the bucket is missing, still import the bills and warn (Excel import
+  // must not be blocked by storage), unlike the manual fallback above.
+  let photo_url=null,pdfNote='';
+  if(isPdf(file)){try{photo_url=await uploadPdf(file,fresh[0].date||today());pdfNote=' PDF stored for record.'}
+   catch(err){pdfNote=' ⚠ Bills imported, but storing the PDF failed ('+err.message+') — re-run supabase/schema.sql to create the invoice-photos bucket.'}}
+  for(const b of fresh){
+   const date=b.date||today();
+   const{error}=await sb.from('invoices').insert({kind:'sales',party_name:b.party_name,invoice_no:b.invoice_no||null,date,total:b.total,profit:Math.round(b.profitCalc*100)/100,items:b.items,photo_url});
+   if(error){failed++;errs.push((b.invoice_no||b.party_name)+': '+error.message);continue}
+   saved++;savedTotal+=b.total;
+   const agg=byDate.get(date)||{total:0,profit:0};agg.total+=b.total;agg.profit+=b.profitCalc;byDate.set(date,agg);
+   if(deductStock)for(const i of b.items){const p=products.find(p=>p.name.toLowerCase()===i.name.trim().toLowerCase());
+    if(p)stockUse.set(p.id,(stockUse.get(p.id)||0)+i.qty)}
+   const pn=b.party_name.trim();
+   if(pn&&pn!=='Cash / Walk-in'&&!knownParties.has(pn.toLowerCase())){knownParties.add(pn.toLowerCase());newParties.add(pn)}
+  }
+  let dailyNote='';
+  if(addDaily&&saved){try{for(const[date,agg]of byDate)await addToDaily(date,channel,agg.total,agg.profit);
+    dailyNote=` Added to ${channel} daily sales for ${byDate.size} day(s), so net profit counts it.`}
+   catch(err){dailyNote=' ⚠ Bills saved, but adding to daily sales failed: '+err.message}}
+  if(deductStock&&saved){for(const[id,qty]of stockUse){const p=products.find(p=>p.id===id);
+    if(p)await sb.from('products').update({stock:+p.stock-qty}).eq('id',id)}}
+  let partyNote='';
+  if(newParties.size){const{error}=await sb.from('parties').insert([...newParties].map(name=>({name,type:'customer'})));
+   if(!error)partyNote=` ${newParties.size} new customer(s) added to Parties.`}
+  setMsg(`Import done: ${saved} bill(s) saved (${inr(savedTotal)} sales), ${rows.length-fresh.length} duplicate(s) skipped${failed?`, ${failed} failed: ${errs.slice(0,3).join('; ')}`:''}.${dailyNote}${partyNote}${pdfNote}`);
+  setBills(null);setFile(null);setFileName('');reload();setBusy(false)}
+ return <div className="card"><h3>Import MyBillBook sales report (Excel / CSV / PDF)</h3>
+ <p className="note">MyBillBook → Reports → Sales report → Export Excel/CSV <b>or PDF</b> → choose the file below and press <b>Submit</b> next to it. Submit only reads the file and shows a preview — nothing is saved until you press <b>Confirm import</b>. Excel is still the most accurate; a PDF is read from its text when possible, and if its bills cannot be read (scanned/summary PDF) you can store the PDF and type its total instead. Bills already imported are skipped, so re-uploading the same file is safe. Import retail and distribution reports separately, choosing the channel below each time. ⚠ If a day's total was already typed manually in Retail/Distribution including these bills, untick "add to daily sales" or it will count twice.</p>
+ <label>Channel: <select value={channel} onChange={e=>{setChannel(e.target.value);setMarginPct(e.target.value==='retail'?15:8)}}>
+ <option value="distribution">Distribution</option><option value="retail">Retail counter</option></select></label>
+ <label>Margin % (used only where item cost/profit is not known): <input type="number" value={marginPct} onChange={e=>setMarginPct(+e.target.value)}/></label>
+ <label><input type="checkbox" checked={addDaily} onChange={e=>setAddDaily(e.target.checked)}/> Add to daily sales + net profit (per bill date)</label>
+ <label><input type="checkbox" checked={deductStock} onChange={e=>setDeductStock(e.target.checked)}/> Also deduct item stock from inventory (leave unticked if inventory stock was imported from MyBillBook after these sales — it already reflects them)</label>
+ <div className="importrow">
+ <input type="file" accept=".xlsx,.xls,.csv,.pdf,application/pdf" onChange={e=>{setFile(e.target.files[0]||null);setBills(null);setManual(null);setMsg('')}}/>
+ <button type="button" disabled={!file||busy} onClick={submitFile}>{busy?'Reading…':'Submit — read file'}</button>
+ </div>
+ {file&&<p className="note">Selected: <b>{file.name}</b> — press Submit to read it. Nothing is saved until you confirm the preview.</p>}
+ <button type="button" className="ghost" onClick={()=>{const ws=XLSX.utils.json_to_sheet([
+   {'Invoice Date':'22/12/2026','Invoice No':'INV-101','Party Name':'Ramesh Stores','Item Name':'Diaper M','Qty':2,'Rate':500,'Total Amount':1000},
+   {'Invoice Date':'22/12/2026','Invoice No':'INV-102','Party Name':'Cash','Item Name':'','Qty':'','Rate':'','Total Amount':1349}]);
+  const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'Sales');XLSX.writeFile(wb,'mybillbook-sales-report-sample.xlsx')}}>Download sample Excel format</button>
+ {msg&&<p className="note">{msg}</p>}
+ {manual&&<div className="card"><h4>Store PDF + enter its total manually</h4>
+ <p className="note">The PDF file itself will be stored for record. Profit is taken at the {marginPct}% margin above{addDaily?' and added to daily sales/net profit':''}. Importing the same PDF name for the same date again is blocked as a duplicate.</p>
+ <label>Report date: <input type="date" value={manual.date} onChange={e=>setManual({...manual,date:e.target.value})}/></label>
+ <label>Total sales in this PDF report ₹: <input type="number" value={manual.total} onChange={e=>setManual({...manual,total:e.target.value})} placeholder="e.g. 45670"/></label>
+ <label>Party / note (optional): <input value={manual.party} onChange={e=>setManual({...manual,party:e.target.value})} placeholder="MyBillBook sales report (PDF)"/></label>
+ <label>Invoice/report no (optional): <input value={manual.invoice_no} onChange={e=>setManual({...manual,invoice_no:e.target.value})} placeholder={'Defaults to PDF:'+(file?.name||'report.pdf')}/></label>
+ <button type="button" disabled={busy||!(+manual.total>0)} onClick={submitManualPdf}>{busy?'Saving…':'Submit PDF + save total'}</button>{' '}
+ <button type="button" className="ghost" onClick={()=>{setManual(null);setMsg('')}}>Cancel</button></div>}
+ {bills&&<><p><b>{fileName}</b>: {rows.length} bill(s), total {inr(rows.reduce((x,b)=>x+b.total,0))} · {fresh.length} new ({inr(fresh.reduce((x,b)=>x+b.total,0))}, profit {inr(fresh.reduce((x,b)=>x+b.profitCalc,0))}) · {rows.length-fresh.length} duplicate(s) will be skipped</p>
+ <table><thead><tr><th>Date</th><th>Invoice no</th><th>Party</th><th>Items</th><th>Total</th><th>Profit</th><th>Status</th></tr></thead>
+ <tbody>{rows.slice(0,50).map((b,i)=><tr key={i}><td>{b.date||today()+' (today)'}</td><td>{b.invoice_no||'—'}</td><td>{b.party_name}</td>
+ <td>{b.items.length?b.items.map(x=>`${x.name} ×${x.qty}`).join(', '):'—'}</td><td>{inr(b.total)}</td><td>{inr(b.profitCalc)}</td>
+ <td>{b.dup?'Duplicate — skip':'New'}</td></tr>)}</tbody></table>
+ {rows.length>50&&<p className="note">Showing first 50 of {rows.length} bills.</p>}
+ <button disabled={busy||!fresh.length} onClick={confirmImport}>{busy?'Importing…':`Confirm import — save ${fresh.length} new bill(s) as ${channel}`}</button>{' '}
+ <button type="button" className="ghost" onClick={()=>{setBills(null);setMsg('')}}>Cancel</button></>}
+ </div>}
+function Invoices({invoices,products,parties,admin,reload}){const[kind,setKind]=useState('purchase');const[party,setParty]=useState('');const[no,setNo]=useState('');const[date,setDate]=useState(today());
  const[channel,setChannel]=useState('retail');const[addDaily,setAddDaily]=useState(true);const[file,setFile]=useState(null);
  const[items,setItems]=useState([{name:'',qty:1,rate:0}]);const[msg,setMsg]=useState('');const[busy,setBusy]=useState(false);const[urls,setUrls]=useState({});const[fileKey,setFileKey]=useState(0);
  const total=items.reduce((x,i)=>x+i.qty*i.rate,0);
@@ -169,6 +343,7 @@ function Invoices({invoices,products,admin,reload}){const[kind,setKind]=useState
    setMsg(err.message);reload();
   }finally{setBusy(false)}}
  return <div className="card"><h2>Invoices</h2><p className="note">Attach the company invoice photo/PDF (purchase) or manual/MyBillBook bill photo (sales) for record, and type the items to update stock/profit — there is no auto-read/OCR. Company invoice = Purchase, manual/MyBillBook bill = Sales.</p>
+ {admin&&<SalesImport invoices={invoices} products={products} parties={parties||[]} reload={reload}/>}
  {admin&&<form onSubmit={save}><select value={kind} onChange={e=>setKind(e.target.value)}><option value="purchase">Purchase (company)</option><option value="sales">Sales bill</option></select>
  <input type="date" value={date} onChange={e=>setDate(e.target.value)}/>
  <input placeholder="Party name" value={party} onChange={e=>setParty(e.target.value)}/><input placeholder="Invoice no" value={no} onChange={e=>setNo(e.target.value)}/>

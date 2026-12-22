@@ -1,7 +1,7 @@
 # Mother Care CRM
 
 Net-profit-first CRM for Mother Care & Surgicals: distribution + retail counter
-daily sales, inventory with MyBillBook Excel/CSV import, purchase/sales invoices
+daily sales, inventory and sales-report MyBillBook Excel/CSV/PDF import, purchase/sales invoices
 with photo/PDF attachment and per-bill profit, barcode scanner (USB + phone
 camera), customers/suppliers, udhaar/dues, expenses (fixed + other), low-stock
 alerts, and monthly reports. Admin has full access; employees are read-only
@@ -11,11 +11,16 @@ profit, expenses, reports and purchase-invoice photos from them — see
 
 ## Setup
 
-1. Supabase project → SQL Editor → run `supabase/schema.sql`. This creates the
-   tables, RLS policies, the preloaded fixed expenses, and the private
-   `invoice-photos` Storage bucket with its policies (authenticated read via
-   signed URL, admin-only upload/delete). Re-running the file is safe
-   (idempotent) — do that if you set up an older version without the bucket.
+1. Supabase project → SQL Editor → run `supabase/schema.sql`. **First select
+   all old text in the editor tab and delete it, then paste the whole file
+   once** — pasting it below/after old queries duplicates a `create policy`
+   block and gives error 42710, `policy "invoice_photos_delete" ... already
+   exists`. This creates the tables, RLS policies, the preloaded fixed
+   expenses, and the private `invoice-photos` Storage bucket with its
+   policies (authenticated read via signed URL, admin-only upload/delete).
+   Every policy is `drop policy if exists` + `create policy`, so re-running
+   the whole file is safe (idempotent) — do that if you set up an older
+   version without the bucket or uploads say "Bucket not found".
 2. Authentication → Users → create admin + employee users (email/password).
    Copy each UUID and run the two commented `insert into profiles...` lines at
    the end of `schema.sql` with role `admin` / `employee`.
@@ -51,6 +56,34 @@ profit, expenses, reports and purchase-invoice photos from them — see
   sales" (ticked by default, retail/distribution selectable) adds the bill
   total + exact profit into that date's daily-sales row; untick if the bill is
   already included in the day's total, to avoid double counting.
+- **MyBillBook sales report import (Invoices tab, admin):** MyBillBook →
+  Reports → Sales report → Export **Excel/CSV or PDF** → choose the file in
+  the "Import MyBillBook sales report" box and press **Submit — read file**
+  next to it. Yes, a Submit button is needed and is there: Submit only reads
+  the file and shows a preview (nothing is saved yet); saving happens only
+  when you then press **Confirm import**. Choose Retail or Distribution first
+  (import the two channels as separate files). Date, invoice no, party, items
+  and total are auto-matched; a preview shows every bill, its profit and the
+  file total to check against MyBillBook before confirming. **PDF:** the
+  report text is parsed the same way when possible (Excel is still the most
+  accurate) and the PDF itself is stored in the `invoice-photos` bucket,
+  linked from its bills. If a PDF's bills cannot be read (scanned/image or
+  summary-only PDF), the box switches to "Store PDF + enter its total
+  manually": the printed grand total is prefilled when found, you check/type
+  the total and date, and **Submit PDF + save total** stores the PDF and
+  saves that total (profit at the margin % chosen, added to daily sales if
+  ticked). Re-importing the same PDF name for the same date is blocked as a
+  duplicate. Profit comes from
+  the report's profit column if present, else exact inventory cost for matched
+  items, else the margin % you set (default 8% distribution / 15% retail).
+  Confirmed bills are saved as sales invoices, added to daily sales per bill
+  date (so dashboard net profit counts them), and new parties are added as
+  customers. **Duplicates are skipped** (same invoice no + date already saved),
+  so re-uploading the same/overlapping report is safe. Stock deduction is an
+  unticked option — leave it unticked if inventory was imported from MyBillBook
+  after those sales, since that stock already reflects them. If a day's total
+  was already typed manually including these bills, untick "add to daily
+  sales" to avoid double counting.
 - **Inventory:** import a MyBillBook Excel/CSV export (name, barcode, stock,
   purchase, selling, MRP columns auto-matched). Re-importing is safe: a product
   with the same barcode (or, failing that, the exact same name) is updated with

@@ -1,5 +1,7 @@
 # Mother Care CRM
 
+> **Update:** profit is now calculated from sales bills tagged MyBillBook / Manual / Counter. Run `supabase/migration_3_sources.sql` once after `schema.sql`. The daily-sales notes below are out of date.
+
 Net-profit-first CRM for Mother Care & Surgicals: distribution + retail counter
 daily sales, inventory and sales-report MyBillBook Excel/CSV/PDF import, purchase/sales invoices
 with photo/PDF attachment and per-bill profit, barcode scanner (USB + phone
